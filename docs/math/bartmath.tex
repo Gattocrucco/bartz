@@ -4,11 +4,14 @@
 % from it as a special case.
 % Chapter 1 (full.tex):    multivariate continuous or binary (probit)
 %            outcomes with heteroskedastic errors of precision A_i Lambda A_i,
-%            Wishart priors on the leaf precision Lambda_mu and on Lambda
-%            (or independent gammas when Lambda is diagonal), Dirichlet prior
-%            on the split variable with Beta hyperprior on its concentration.
-% Chapter 2 (vanilla.tex): univariate continuous, homoskedastic, uniform
-%            split-variable prior, obtained by substitution into Chapter 1.
+%            a prior on the number of trees m, Wishart priors on the
+%            precision Lambda_f of the sum of trees (the leaf precision is
+%            m Lambda_f) and on Lambda (or independent gammas when Lambda is
+%            diagonal), Dirichlet prior on the split variable with Beta
+%            hyperprior on its concentration.
+% Chapter 2 (vanilla.tex): univariate continuous, homoskedastic, fixed
+%            number of trees, uniform split-variable prior, obtained by
+%            substitution into Chapter 1.
 
 \documentclass[a4paper]{report}
 
@@ -57,10 +60,15 @@
 \newcommand{\mW}{W}
 \newcommand{\mA}{A}
 \newcommand{\va}{\mathbf{a}}
+\newcommand{\vc}{\mathbf{c}}
+\newcommand{\vd}{\mathbf{d}}
+\newcommand{\vu}{\mathbf{u}}
+\newcommand{\vzeta}{\bm{\zeta}}
 \newcommand{\mS}{\Sigma}
 \newcommand{\mSm}{\Sigma_{\mu}}
 \newcommand{\mLam}{\Lambda}
 \newcommand{\mLamm}{\Lambda_{\mu}}
+\newcommand{\mLamf}{\Lambda_{f}}
 \newcommand{\tr}{\operatorname{tr}}
 \newcommand{\nmindn}{n^{\min}_{\mathrm{dn}}}
 \newcommand{\nminleaf}{n^{\min}_{\mathrm{leaf}}}

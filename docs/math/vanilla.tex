@@ -4,7 +4,7 @@
 
 This chapter derives the original BART of Chipman, George \& McCulloch (2010)
 as a special case of the model in \autoref{ch:full}: univariate outcome,
-homoskedastic Gaussian noise.
+homoskedastic Gaussian noise, fixed number of trees.
 
 %-----------------------------------------------------------------------------
 \section{Substitutions}
@@ -15,16 +15,25 @@ The specialisation is
 	\label{eq:subst}
 	\begin{alignedat}{4}
 		\setB &= \emptyset,  & \qquad k     &= 1,             & \qquad w     &\equiv 1,      & \qquad \vs  &= (1/p, \dots, 1/p), \\
-		\va_i &\equiv 1,     & \qquad \mLam &= 1/\sigsq,      & \qquad \mLamm &= 1/\smsq,    & \qquad \Psi &= \nu\lambda, \\
-		\nmindn &= 0,        & \qquad \nminleaf &= 5 .
+		\va_i &\equiv 1,     & \qquad \mLam &= 1/\sigsq,      & \qquad \mLamf &= 1/(m\smsq), & \qquad \Psi &= \nu\lambda, \\
+		\nmindn &= 0,        & \qquad \nminleaf &= 5,         & \qquad m     &= \bar m .
 	\end{alignedat}
 \end{equation}
-All $k \times k$ matrices become scalars, there are no latent outcomes
-($\vyt_i = \vy_i$), the leaf precision $\mLamm$ is fixed rather than drawn
-from \eqref{eq:mv-Lamm-prior} (so the update of \S\ref{sec:mv-Lamm} is
-skipped), the split-variable probabilities $\vs$ are fixed rather than drawn
-from \eqref{eq:mv-s-prior} (so $\theta$ and its hyperprior play no role),
-and the dictionary between the two chapters is:
+All $k \times k$ matrices become scalars, and there are no latent outcomes
+($\vyt_i = \vy_i$). Three parameters become constants:
+\begin{itemize}
+	\item the number of trees $m$, fixed rather than given the prior of
+	      \S\ref{sec:mv-num-trees-prior}, so the update of
+	      \S\ref{sec:mv-num-trees} is skipped;
+	\item the precision $\mLamf$ of the sum of trees, fixed rather than drawn
+	      from \eqref{eq:mv-Lamf-prior}, so the update of
+	      \S\ref{sec:mv-Lamf} is skipped, and the leaf precision
+	      $\mLamm = m \mLamf = 1/\smsq$ is a constant too;
+	\item the split-variable probabilities $\vs$, fixed rather than drawn
+	      from \eqref{eq:mv-s-prior}, so $\theta$ and its hyperprior play no
+	      role.
+\end{itemize}
+The dictionary between the two chapters is:
 \begin{center}
 	\begin{tabular}{lll}
 		\toprule
@@ -72,8 +81,9 @@ with regression function and sum of trees
 	\label{eq:sum-of-trees}
 	g(\vx; T, \vM) = \sum_{\ell \in L(T)} \mu_\ell\, \Ind[\ell(\vx; T) = \ell],
 	\qquad
-	f(\vx) = \sum_{t=1}^m g(\vx;\, T_t, \vM_t).
+	f(\vx) = \sum_{t=1}^m g(\vx;\, T_t, \vM_t),
 \end{equation}
+where the number of trees $m$ is a constant, not a parameter.
 
 %-----------------------------------------------------------------------------
 \section{The generative model}
@@ -109,16 +119,17 @@ one, so the support, hence the target, is the same.
 
 \subsection{Leaf prior}
 
-Equation \eqref{eq:mv-leaf-prior} with $\mLamm = 1/\smsq$ is
+Equation \eqref{eq:mv-leaf-prior} with $\mLamm = m \mLamf = 1/\smsq$ is
 \begin{equation}
 	\label{eq:leaf-prior}
 	\mu_\ell \mid T_t \stackrel{\text{i.i.d.}}{\sim}
 	\N\!\left(0, \smsq\right),
 	\qquad \ell \in L(T_t).
 \end{equation}
-The variance $\smsq$ is calibrated so that the prior on the sum of trees
-$f(\vx)$ has standard deviation $\sqrt{m}\,\sm$ controlled by the user. Bartz
-stores the precision of the sum, $1/(m\smsq)$, in the field
+The user controls the prior standard deviation of the sum of trees
+$f(\vx)$, which by \eqref{eq:mv-Lamf} is $\mLamf^{-1/2} = \sqrt{m}\,\sm$,
+and the leaf variance $\smsq$ follows from it. Bartz stores
+$\mLamf = 1/(m\smsq)$ in the field
 \texttt{Forest.sum\_trees\_prior\_cov\_inv}; stochtree's
 \texttt{GaussianConstantLeafModel} stores $\tau \equiv \smsq$.
 
@@ -144,9 +155,10 @@ set $\nu$ and $\lambda = \texttt{sigma\_scale}^2$.
 \subsection{Bayesian network}
 \label{sec:bn}
 
-With $\vs$ fixed, the factors $p(\theta)\,p(\vs \mid \theta)$ of
-\eqref{eq:mv-joint} disappear and $p(T_t \mid \vs)$ becomes a fixed tree
-prior $p(T_t)$, so the joint density reads
+With $m$, $\mLamf$ and $\vs$ fixed, the factors $p(m)$, $p(\mLamf)$ and
+$p(\theta)\,p(\vs \mid \theta)$ of \eqref{eq:mv-joint} disappear and
+$p(T_t \mid \vs)$ becomes a fixed tree prior $p(T_t)$, so the joint density
+reads
 \begin{equation}
 	\label{eq:joint}
 	p(\vy, T_{1:m}, \vM_{1:m}, \sigsq)
@@ -155,7 +167,8 @@ prior $p(T_t)$, so the joint density reads
 \end{equation}
 with $p(\vM_t \mid T_t) = \prod_{\ell \in L(T_t)} \N(\mu_\ell;\, 0, \smsq)$.
 The graphical model is that of \S\ref{sec:mv-bn} without the $\theta$ and
-$\vs$ nodes and without the $\va_i$ input node:
+$\vs$ nodes, without the $\va_i$ input node, and with the $m$ and $\mLamf$
+nodes merged into the constant $\smsq$:
 \begin{center}
 	\begin{tikzpicture}[node distance=0.9cm and 1.6cm,
 			every node/.style={font=\footnotesize}]

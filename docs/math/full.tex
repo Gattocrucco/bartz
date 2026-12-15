@@ -8,9 +8,12 @@ most general model treated in this document:
 	\item each outcome $\vy_i$ is a $k$-vector, whose components are each
 	      either continuous or binary; binary components are modelled with a
 	      probit link, through a latent Gaussian outcome;
+	\item the regression function is a sum of $m$ trees, whose number $m$ is
+	      a parameter, with an arbitrary prior on $\{1, \dots, \bar m\}$;
 	\item each leaf parameter $\vmu_\ell$ is a $k$-vector, with a centred
-	      multivariate-Gaussian prior of precision $\mLamm$, which has a
-	      Wishart conjugate prior;
+	      multivariate-Gaussian prior of precision $m \mLamf$, where
+	      $\mLamf$, the prior precision of the sum of trees, has a Wishart
+	      conjugate prior;
 	\item the noise on the (latent) outcome has precision $\mA_i \mLam \mA_i$
 	      where $\mA_i = \diag\va_i$ is a fixed (known) diagonal matrix of
 	      nonnegative datapoint-specific precision scales, and $\mLam$ is a
@@ -26,10 +29,10 @@ most general model treated in this document:
 \end{itemize}
 Working in the multivariate setting it is more convenient to deal with
 precision matrices than with covariance matrices, so throughout this chapter
-$\mLam$ and $\mLamm$ are the primary parameters: all Gaussian distributions
+$\mLam$ and $\mLamf$ are the primary parameters: all Gaussian distributions
 are written in precision form $\N_k(\cdot, \mLam^{-1})$ and the conjugate
-priors on $\mLam$ and $\mLamm$ are Wisharts (rather than inverse-Wisharts on
-the covariances $\mLam^{-1}$, $\mLamm^{-1}$). Using precision scales $\va_i$ in place of weights
+priors on $\mLam$ and $\mLamf$ are Wisharts (rather than inverse-Wisharts on
+the covariances $\mLam^{-1}$, $\mLamf^{-1}$). Using precision scales $\va_i$ in place of weights
 also relaxes positivity: $a_{i,j} = 0$ is admissible and corresponds to a
 missing $j$-th component of $\vy_i$ (infinite noise on that coordinate).
 Following bartz, when some component can be missing on its own or is binary,
@@ -72,6 +75,10 @@ A BART model uses a sum of $m$ such trees,
 	\label{eq:mv-sum-of-trees}
 	f(\vx) = \sum_{t=1}^m g(\vx; T_t, M_t) \in \R^k.
 \end{equation}
+The number of trees $m \in \{1, \dots, \bar m\}$ is a parameter of the model
+like the trees themselves, $\bar m$ being a fixed maximum. We write
+$T_{1:m}$, $M_{1:m}$ for the trees and their leaf arrays; conditioning on
+them implies conditioning on $m$.
 
 %-----------------------------------------------------------------------------
 \section{The generative model}
@@ -187,10 +194,28 @@ restriction that $\mLam$ be diagonal). The implementation takes advantage of
 this to simplify the code. In some places this does not hold, and we will point
 it out.
 
+\subsection{Number of trees prior}
+\label{sec:mv-num-trees-prior}
+
+The number of trees has an arbitrary prior $p(m)$ on
+$\{1, \dots, \bar m\}$. bartz takes it as a table of log probabilities, up
+to a constant; \texttt{make\_num\_trees\_prior} fills the table with the
+geometric prior
+\begin{equation}
+	\label{eq:mv-m-prior}
+	p(m) \propto e^{-\gamma m},
+	\qquad m = 1, \dots, \bar m,
+\end{equation}
+in which each tree costs $\gamma$ (\texttt{cost}) in log probability. The
+prior leaves out $m = 0$ for the sake of the sampler
+(\S\ref{sec:mv-num-trees}). bartz also allows keeping $m$ fixed, as in the
+original BART: this is a point-mass prior, and amounts to skipping the
+update of \S\ref{sec:mv-num-trees}.
+
 \subsection{Tree-structure prior}
 \label{sec:mv-tree-prior}
 
-A priori, each tree $T_t$ is drawn independently from the CGM process. Working
+Given $m$, each tree $T_t$ is drawn independently from the CGM process. Working
 node-by-node from the root, a node at depth $d \ge 0$ (with the root at depth
 $0$) is, conditionally on existing, internal (i.e., nonterminal) with
 probability
@@ -239,24 +264,48 @@ bartz also accepts variables with none (\texttt{max\_split}$_v = 0$), and
 ignores them, as if they were not among the $p$ variables of the model.
 
 We write $p(T_t \mid \vs)$ for the probability of the tree structure
-(including the splitting rules) under this prior.
+(including the splitting rules) under this prior. A tree without decision
+nodes, a \emph{lone root}, has a single leaf, and probability
+\begin{equation}
+	\label{eq:mv-plr}
+	p_{\mathrm{LR}} \coloneqq 1 - p_{\mathrm{NT}}(0)
+\end{equation}
+whatever $\vs$.
 
 \paragraph{Minimum-count constraints.}
 For any node $\eta$ of a tree, let $n_\eta$ be the number of training
 points routed through $\eta$, i.e., the sum of the leaf counts $n_\ell$ of
 \eqref{eq:mv-Iell} over the leaves below $\eta$. bartz optionally restricts
-the support of the prior to the trees in which every decision node has
+the support of the prior to the forests in which every decision node has
 $n_\eta \ge \nmindn$ and every leaf has $n_\eta \ge \nminleaf$
 (\texttt{min\_points\_per\_decision\_node} and
-\texttt{min\_points\_per\_leaf}; unset means $0$, i.e., no constraint), and
-renormalises it on that support. The two thresholds are independent; the
-natural pairing is $\nmindn = 2\nminleaf$, since a decision node whose two
-leaf children meet the leaf threshold meets it automatically. Like the
-requirement of CGM (2010) of at least five observations per leaf, this makes
-the prior depend on the training covariates. The derivations below use the
-unrestricted prior: the sampler never leaves the support
-(\S\ref{sec:mv-grow}), and within it the support indicator and its
-normalising constant cancel in every prior ratio $p(T')/p(T)$.
+\texttt{min\_points\_per\_leaf}; unset means $0$, i.e., no constraint); a
+lone root is always allowed, however few the datapoints. The two thresholds
+are independent; the natural pairing is
+$\nmindn = 2\nminleaf$, since a decision node whose two leaf children meet
+the leaf threshold meets it automatically. Like the requirement of CGM
+(2010) of at least five observations per leaf, this makes the prior depend
+on the training covariates.
+
+The restriction is on the forest as a whole: the joint prior of all the
+parameters is the unrestricted one, on the forests whose trees all satisfy
+the constraints, renormalised by a single constant. The derivations below
+use the unrestricted prior: on the support the two differ by a constant
+factor, which drops out of every full conditional and acceptance ratio, and
+the sampler never leaves the support (\S\ref{sec:mv-grow},
+\S\ref{sec:mv-num-trees}).
+
+The restriction changes the marginal prior of what the trees depend on. Let
+$Z(\vs) \le 1$ be the probability that a tree drawn from $p(T \mid \vs)$
+satisfies the constraints, which has no closed form. The marginal prior of
+$m$ and $\vs$ is proportional to the unrestricted one times $Z(\vs)^m$:
+$p(m)$ is the prior before the restriction, and each tree costs an
+additional $-\log Z(\vs)$, more as the datapoints get fewer. If they are too
+few for any decision node, $Z = p_{\mathrm{LR}}$ and $m$ follows
+$p(m) p_{\mathrm{LR}}^m$. To sample from the restricted prior with $\vs$
+fixed, \texttt{bartz.debug.sample\_prior} draws $m$ from $p(m)$, then $m$
+trees from the unrestricted prior, and starts over if one of them does not
+satisfy the constraints.
 
 \subsection{Variable selection prior}
 \label{sec:mv-sparse-prior}
@@ -282,19 +331,31 @@ covers the hyperprior; fixing $\theta$ amounts to skipping its update in
 \subsection{Leaf prior}
 \label{sec:mv-leaf-prior}
 
-Conditional on the tree and on the leaf precision $\mLamm$, the leaf
-parameters are i.i.d.\ centred multivariate Gaussian in precision form:
+Conditional on the trees, the leaf parameters are i.i.d.\ centred
+multivariate Gaussian in precision form:
 \begin{equation}
 	\label{eq:mv-leaf-prior}
-	\vmu_\ell \mid T_t, \mLamm \stackrel{\text{i.i.d.}}{\sim}
+	\vmu_\ell \mid T_t, m, \mLamf \stackrel{\text{i.i.d.}}{\sim}
 	\N_k\left(\mathbf{0}, \mLamm^{-1}\right),
+	\qquad
+	\mLamm \coloneqq m \mLamf,
 	\qquad \ell \in L(T_t),
 \end{equation}
-with the same $\mLamm$ for all leaves of all trees. The precision has the
-conjugate Wishart prior
+with the same \emph{leaf precision} $\mLamm$ for all leaves of all trees. It
+is proportional to the number of trees so that the prior on their sum does
+not depend on it: any $\vx$ falls in one leaf per tree, so
 \begin{equation}
-	\label{eq:mv-Lamm-prior}
-	\mLamm \sim \W(\nu_\mu, \Psi_\mu).
+	\label{eq:mv-Lamf}
+	f(\vx) \mid m, \mLamf \sim \N_k\left(\mathbf{0}, \mLamf^{-1}\right).
+\end{equation}
+The parameter of the model is thus $\mLamf$, the prior precision of the sum
+of trees, and $\mLamm$ is a shorthand: in the updates of a single tree,
+where $m$ and $\mLamf$ are held fixed and enter only through $\mLamm$, we
+condition on $\mLamm$ in their place. $\mLamf$ has the conjugate Wishart
+prior
+\begin{equation}
+	\label{eq:mv-Lamf-prior}
+	\mLamf \sim \W(\nu_f, \Psi_f).
 \end{equation}
 Throughout, $\W(\nu, \Psi)$ denotes the Wishart with $\nu > k - 1$ degrees
 of freedom and inverse-scale (rate) matrix $\Psi \in \R^{k \times k}$, with
@@ -305,22 +366,22 @@ density
 	\exp\left(-\frac{1}{2}\tr(\Psi \mW)\right);
 \end{equation}
 its mean is $\nu \Psi^{-1}$, and each variance $(\mW^{-1})_{jj}$ is a priori
-$\IG((\nu - k + 1)/2, \Psi_{jj}/2)$. For $k = 1$, \eqref{eq:mv-Lamm-prior} is the shape--rate
-gamma prior $\Gamma(\nu_\mu/2, \psi_\mu/2)$ on $1/\smsq$, i.e.,
-$\smsq \sim \IG(\nu_\mu/2, \psi_\mu/2)$.
+$\IG((\nu - k + 1)/2, \Psi_{jj}/2)$. For $k = 1$, \eqref{eq:mv-Lamf-prior}
+is the shape--rate gamma prior $\Gamma(\nu_f/2, \psi_f/2)$ on the scalar
+$\mLamf = 1/(m\smsq)$, with $\smsq$ the variance of a leaf, i.e.,
+$m\smsq \sim \IG(\nu_f/2, \psi_f/2)$.
 
-Conditional on $\mLamm$, the prior on the sum of trees is
-$f(\vx) \mid \mLamm \sim \N_k(\mathbf{0}, m \mLamm^{-1})$; the hyperprior is
-centred, through $\nu_\mu \Psi_\mu^{-1}$, so that this has user-controlled
-variability, and $\nu_\mu$ sets how far the data may move it. bartz also
-allows keeping $\mLamm$ fixed at a chosen value, as in the original BART:
-this is the limit $\nu_\mu \to \infty$ at fixed $\nu_\mu \Psi_\mu^{-1}$, and
-amounts to skipping the update of \S\ref{sec:mv-Lamm}.
+The hyperprior is centred, through $\nu_f \Psi_f^{-1}$, so that the sum of
+trees has user-controlled variability, and $\nu_f$ sets how far the data
+may move it. bartz also allows keeping $\mLamf$ fixed at a chosen value, as
+in the original BART: this is the limit $\nu_f \to \infty$ at fixed
+$\nu_f \Psi_f^{-1}$, and amounts to skipping the update of
+\S\ref{sec:mv-Lamf}.
 
-Unlike $\mLam$ (\S\ref{sec:mv-Lam-prior}), $\mLamm$ stays dense whatever the
+Unlike $\mLam$ (\S\ref{sec:mv-Lam-prior}), $\mLamf$ stays dense whatever the
 outcome types and missingness pattern: the leaves are never partially
 observed, and the unit choice $\lambda_j = 1$ for the binary components fixes
-the scale of $f_j$, so every entry of $\mLamm$ is identified.
+the scale of $f_j$, so every entry of $\mLamf$ is identified.
 
 \subsection{Error precision prior}
 \label{sec:mv-Lam-prior}
@@ -386,19 +447,20 @@ from the model along with the missing continuous components. Putting the
 pieces together, the joint density factorises as
 \begin{align}
 	\label{eq:mv-joint}
-	p(Y, Z, T_{1:m}, M_{1:m}, \mLam, \mLamm, \vs, \theta)
-	 & = p(\theta) p(\vs \mid \theta) p(\mLam) p(\mLamm)
+	p(Y, Z, m, T_{1:m}, M_{1:m}, \mLam, \mLamf, \vs, \theta)
+	 & = p(\theta) p(\vs \mid \theta) p(\mLam) p(\mLamf) p(m)
 	\\
-	 & \quad \cdot \prod_{t=1}^m p(T_t \mid \vs) p(M_t \mid T_t, \mLamm)
+	 & \quad \cdot \prod_{t=1}^m p(T_t \mid \vs) p(M_t \mid T_t, m, \mLamf)
 	\notag \\
 	 & \quad \cdot \prod_{i=1}^n p(\vyt_{i,O_i} \mid T_{1:m}, M_{1:m}, \mLam)
 	\prod_{j \in \setB \cap O_i} p(y_{i,j} \mid z_{i,j}),
 	\notag
 \end{align}
-with $p(M_t \mid T_t, \mLamm) = \prod_{\ell \in L(T_t)} \N_k(\vmu_\ell;
-	\mathbf{0}, \mLamm^{-1})$, $p(\vyt_{i,O_i} \mid \cdots)$ the Gaussian of
-\eqref{eq:mv-lik-diag} (or of \eqref{eq:mv-lik} in the dense case), and
-$p(y_{i,j} \mid z_{i,j}) = \Ind[y_{i,j} = \Ind[z_{i,j} > 0]]$.
+with $p(M_t \mid T_t, m, \mLamf) = \prod_{\ell \in L(T_t)} \N_k(\vmu_\ell;
+	\mathbf{0}, (m \mLamf)^{-1})$, $p(\vyt_{i,O_i} \mid \cdots)$ the Gaussian
+of \eqref{eq:mv-lik-diag} (or of \eqref{eq:mv-lik} in the dense case), and
+$p(y_{i,j} \mid z_{i,j}) = \Ind[y_{i,j} = \Ind[z_{i,j} > 0]]$. It is
+symmetric under permutations of the trees.
 
 Graphically:
 \begin{center}
@@ -409,12 +471,13 @@ Graphically:
 		\node[latent, left=of T]         (s)     {$\vs$};
 		\node[latent, left=of s]         (theta) {$\theta$};
 		\node[latent, right=1.6cm of T]  (mu)    {$\vmu_\ell^{(t)}$};
-		\node[latent, right=1.4cm of mu] (sm)    {$\mLamm$};
+		\node[latent, right=1.4cm of mu] (sm)    {$\mLamf$};
 		\node[latent, right=of sm]       (S)     {$\mLam$};
-		% Top row: hyperparameters
+		% Top row: hyperparameters, and the number of trees
 		\node[const, above=of theta] (abrho) {$a_\theta,b_\theta,\rho$};
 		\node[const, above=of T]     (alpha) {$\alpha,\beta$};
-		\node[const, above=of sm]    (numu)  {$\nu_\mu,\Psi_\mu$};
+		\node[latent, above=of mu]   (m)     {$m$};
+		\node[const, above=of sm]    (numu)  {$\nu_f,\Psi_f$};
 		\node[const, above=of S]     (nu)    {$\nu,\Psi$};
 		% Bottom rows: working outcome and data
 		\node[latent, below=1.6cm of mu] (yt) {$\vyt_i$};
@@ -428,6 +491,7 @@ Graphically:
 		\edge {alpha} {T};
 		\edge {numu}  {sm};
 		\edge {sm}    {mu};
+		\edge {m}     {mu};
 		\edge {nu}    {S};
 		\edge {T}     {mu};
 		\edge {mu}    {yt};
@@ -440,8 +504,14 @@ Graphically:
 		\plate {leaves} {(mu)}          {$\ell \in L(T_t)$};
 		\plate {trees}  {(T)(leaves)}   {$t = 1,\dots,m$};
 		\plate {data}   {(x)(yt)(w)(y)} {$i = 1,\dots,n$};
+
+		% The number of trees sets how many times their plate is repeated
+		\edge {m} {trees.north};
 	\end{tikzpicture}
 \end{center}
+The arrow from $m$ to the plate of the trees stands for $m$ setting how many
+times the plate is repeated; the one to the leaves, for their precision
+$m \mLamf$.
 The dependence of $\vyt_i$ on the tree variables is mediated by the assignment
 $\ell(\vx_i; T_t)$, which is a deterministic function of $\vx_i$ and $T_t$.
 The precision scales $\va_i$ enter as fixed, observed inputs alongside
@@ -453,8 +523,9 @@ components and the sign on the binary ones.
 \label{sec:mv-partial-resid}
 
 Bayesian backfitting handles \eqref{eq:mv-sum-of-trees} by updating one tree
-at a time, holding the others fixed. Define the \emph{partial residual} for
-tree $t$ by removing every other tree's contribution:
+at a time, holding the others and their number fixed. Define the
+\emph{partial residual} for tree $t$ by removing every other tree's
+contribution:
 \begin{equation}
 	\label{eq:mv-partial-resid}
 	\vr_i^{(t)} \coloneqq \vyt_i - \sum_{t' \ne t} g(\vx_i; T_{t'}, M_{t'})
@@ -549,8 +620,8 @@ vanish, the log density is
 $-\frac{1}{2}(\vr_i - \vmu_\ell)^\top\mP_i(\vr_i - \vmu_\ell)$ up to a
 constant, as if $\vr_i$ were a complete $k$-vector with mean $\vmu_\ell$ and
 precision $\mP_i$. Across leaves the residuals are independent because
-$\{I_\ell\}$ partitions the data. Combined with
-$\vmu_\ell \mid \mLamm \sim \N_k(\mathbf{0}, \mLamm^{-1})$, this is a
+$\{I_\ell\}$ partitions the data. Combined with the prior
+\eqref{eq:mv-leaf-prior}, of precision $\mLamm = m \mLamf$, this is a
 Gaussian--Gaussian conjugate update with heterogeneous data precisions.
 
 \begin{prop}[Leaf full conditional]
@@ -961,95 +1032,94 @@ accepted or rejected), the leaves of $T$ are resampled from
 \eqref{eq:mv-leaf-fc}. In the sum-of-trees setting, the residuals of every
 other tree are then refreshed by subtracting the new
 $g(\cdot;  T_t, M_t)$ from the running sum, and the cycle moves to the
-next tree. After all $m$ trees have been updated, $\mLamm$, $\mLam$,
-$\vs$ and $\theta$ are drawn from their full conditionals, derived next; the
-latent outcomes are drawn before the tree sweep.
+next tree. The trees are visited in the order they are stored in, or, with
+\texttt{StepConfig.random\_tree\_scan}, in an order drawn uniformly at random
+at each sweep; a number of trees that is not fixed requires the latter
+(\S\ref{sec:mv-num-trees}). After all $m$ trees have been updated,
+$\mLamf$, $\mLam$, $\vs$, $\theta$ and $m$ are updated in turn, as derived
+next; the latent outcomes are drawn before the tree sweep.
 
 %-----------------------------------------------------------------------------
-\section{Updating the leaf precision}
-\label{sec:mv-Lamm}
+\section{Updating the precision of the sum of trees}
+\label{sec:mv-Lamf}
 
-After all $m$ trees have been updated, the leaf precision $\mLamm$ is drawn
-from its full conditional. Let
+After all $m$ trees have been updated, the prior precision $\mLamf$ of
+their sum is drawn from its full conditional. Let
 \begin{equation}
-	\label{eq:mv-Lamm-count}
-	L \coloneqq \sum_{t=1}^m |L(T_t)|
+	\label{eq:mv-Lamf-count}
+	L \coloneqq \sum_{t=1}^m |L(T_t)|,
+	\qquad
+	Q \coloneqq \sum_{t=1}^m \sum_{\ell \in L(T_t)} \vmu_\ell \vmu_\ell^\top
 \end{equation}
-be the total number of leaves in the forest, and
-\begin{equation}
-	\label{eq:mv-Lamm-rate}
-	\Psi_\mu' \coloneqq \Psi_\mu + \sum_{t=1}^m \sum_{\ell \in L(T_t)}
-	\vmu_\ell \vmu_\ell^\top
-\end{equation}
-the posterior rate matrix.
+be the total number of leaves in the forest and their scatter matrix.
 
-\begin{prop}[Leaf precision full conditional]
-	\label{prop:mv-Lamm}
+\begin{prop}[Sum-of-trees precision full conditional]
+	\label{prop:mv-Lamf}
 	\begin{equation}
-		\label{eq:mv-Lamm-fc}
-		\mLamm \mid T_{1:m}, M_{1:m} \sim \W\left(\nu_\mu + L, \Psi_\mu'\right).
+		\label{eq:mv-Lamf-fc}
+		\mLamf \mid T_{1:m}, M_{1:m} \sim \W\left(\nu_f + L, \Psi_f + m Q\right).
 	\end{equation}
 \end{prop}
 
 \begin{proof}
-	By \eqref{eq:mv-joint}, the factors involving $\mLamm$ are $p(\mLamm)$
-	and $\prod_t p(M_t \mid T_t, \mLamm)$, so
+	By \eqref{eq:mv-joint}, the factors involving $\mLamf$ are $p(\mLamf)$
+	and $\prod_t p(M_t \mid T_t, m, \mLamf)$, so
 	\begin{align}
-		\log p(\mLamm \mid T_{1:m}, M_{1:m})
-		 & = \frac{\nu_\mu - k - 1}{2}\log|\mLamm|
-		- \frac{1}{2}\tr(\Psi_\mu \mLamm)
+		\log p(\mLamf \mid T_{1:m}, M_{1:m})
+		 & = \frac{\nu_f - k - 1}{2}\log|\mLamf|
+		- \frac{1}{2}\tr(\Psi_f \mLamf)
 		\\
 		 & \quad + \sum_{t=1}^m \sum_{\ell \in L(T_t)} \left[
-			\frac{1}{2}\log|\mLamm|
-			- \frac{1}{2}\vmu_\ell^\top \mLamm \vmu_\ell
+			\frac{1}{2}\log|m \mLamf|
+			- \frac{m}{2}\vmu_\ell^\top \mLamf \vmu_\ell
 			\right] + \text{const}
 		\notag \\
-		 & = \frac{\nu_\mu + L - k - 1}{2}\log|\mLamm|
-		- \frac{1}{2}\tr(\Psi_\mu' \mLamm) + \text{const},
+		 & = \frac{\nu_f + L - k - 1}{2}\log|\mLamf|
+		- \frac{1}{2}\tr\bigl((\Psi_f + m Q) \mLamf\bigr) + \text{const},
 	\end{align}
-	writing $\vmu_\ell^\top \mLamm \vmu_\ell = \tr(\vmu_\ell \vmu_\ell^\top
-		\mLamm)$ and collecting the traces into $\Psi_\mu'$. This is the kernel
-	of $\W(\nu_\mu + L, \Psi_\mu')$.
+	writing $\vmu_\ell^\top \mLamf \vmu_\ell = \tr(\vmu_\ell \vmu_\ell^\top
+		\mLamf)$, collecting the traces, and dropping the constant
+	$\log|m \mLamf| - \log|\mLamf| = k \log m$. This is the kernel of
+	$\W(\nu_f + L, \Psi_f + m Q)$.
 \end{proof}
 
 The tree moves of \S\ref{sec:mv-lkratios} integrate the leaves out but
-condition on $\mLamm$, and the leaves are redrawn given $\mLamm$ before this
+condition on $\mLamf$, and the leaves are redrawn given $\mLamf$ before this
 step conditions on them, so the sweep is a valid Gibbs sampler on
-$(T_{1:m}, M_{1:m}, \mLamm)$. Every tree has at least one leaf, so
+$(T_{1:m}, M_{1:m}, \mLamf)$. Every tree has at least one leaf, so
 $L \ge m$, and with the usual hundreds of trees the full conditional is
-dominated by the scatter of the leaves. For $k = 1$, \eqref{eq:mv-Lamm-fc}
-reads $\smsq \mid \cdots \sim \IG\bigl((\nu_\mu + L)/2, (\psi_\mu +
-	\sum_t \sum_\ell \mu_\ell^2)/2\bigr)$. Keeping $\mLamm$ fixed amounts to
+dominated by the scatter of the leaves. For $k = 1$, \eqref{eq:mv-Lamf-fc}
+reads $m\smsq \mid \cdots \sim \IG\bigl((\nu_f + L)/2, (\psi_f +
+	m \sum_t \sum_\ell \mu_\ell^2)/2\bigr)$. Keeping $\mLamf$ fixed amounts to
 skipping this update.
 
 \paragraph{Implementation.}
-In bartz, \texttt{sum\_trees\_prior\_cov\_inv}, both in \texttt{Forest} and in
-the MCMC trace, is $\mLamm / m$, the prior precision of the sum of the $m$
-trees (those in use, if not all are), which unlike $\mLamm$ is not tied to
-their number. In \texttt{Forest} it is a \texttt{Wishart}, which bundles the
-current value with the parameters of the prior \eqref{eq:mv-Lamm-prior} implies
-on $\mLamm / m$, \texttt{nu} $= \nu_\mu$ and \texttt{rate} $= m \Psi_\mu$;
-these are \texttt{None} if $\mLamm$ is fixed.
+In bartz, $\mLamf$ is \texttt{sum\_trees\_prior\_cov\_inv}, both in
+\texttt{Forest} and in the MCMC trace. In \texttt{Forest} it is a
+\texttt{Wishart}, which bundles the current value with the parameters of the
+prior \eqref{eq:mv-Lamf-prior}, \texttt{nu} $= \nu_f$ and \texttt{rate}
+$= \Psi_f$; these are \texttt{None} if $\mLamf$ is fixed. The leaf precision
+$\mLamm = m \mLamf$ is not stored: \texttt{leaf\_prior\_precision} computes
+it where needed.
 
 The update is \texttt{step\_sum\_trees\_prior\_cov\_inv} in
 \texttt{mcmcstep/\_step.py}, called right after the trees, and skipped if
-$\mLamm$ is fixed. It proceeds in two steps:
+$\mLamf$ is fixed. It proceeds in two steps:
 \begin{enumerate}
-	\item \texttt{leaf\_scatter} computes $L$ and $\Psi_\mu' - \Psi_\mu$,
-	      counting only the leaves in use, since the other elements of
-	      \texttt{leaf\_tree} keep stale values; the latter is then
-	      multiplied by $m$;
+	\item \texttt{leaf\_scatter} computes $L$ and $Q$, counting only the
+	      leaves in use, since the other elements of \texttt{leaf\_tree}
+	      keep stale values; the latter is then multiplied by $m$;
 	\item \texttt{sample\_wishart\_posterior}, shared with the error precision
-	      update of \S\ref{sec:mv-Sigma}, adds the prior and draws
-	      $\mLamm / m$, i.e., from \eqref{eq:mv-Lamm-fc} with the rate
-	      multiplied by $m$.
+	      update of \S\ref{sec:mv-Sigma}, adds the prior and draws from
+	      \eqref{eq:mv-Lamf-fc}.
 \end{enumerate}
 
-\texttt{Bart} keeps $\mLamm$ fixed by default. The option
+\texttt{Bart} keeps $\mLamf$ fixed by default. The option
 \texttt{sigma\_mu\_df} makes it random, and sets the degrees of freedom
-$\nu_\mu - k + 1$ of each marginal leaf variance, as \texttt{sigma\_df} does
-for $\mLam$ (\S\ref{sec:mv-Lam-prior}). $\Psi_\mu$ is diagonal and chosen so
-that the prior harmonic mean of each marginal variance is the initial value.
+$\nu_f - k + 1$ of each marginal variance $(\mLamf^{-1})_{jj}$, as
+\texttt{sigma\_df} does for $\mLam$ (\S\ref{sec:mv-Lam-prior}). $\Psi_f$ is
+diagonal and chosen so that the prior harmonic mean of each marginal
+variance is the initial value.
 
 %-----------------------------------------------------------------------------
 \section{Updating the latent outcomes}
@@ -1371,6 +1441,175 @@ initial $\vs$ is uniform, $s_v = 1/p$, so the early sampler draws the split
 variable uniformly at random.
 
 %-----------------------------------------------------------------------------
+\section{Updating the number of trees}
+\label{sec:mv-num-trees}
+
+The last update of the sweep changes $m$ through the lone roots
+(\S\ref{sec:mv-tree-prior}), each of which adds its single leaf to $f$
+everywhere. It replaces all the lone roots at once with a new set of them,
+of any size, given the other trees, the ones with decision nodes, and their
+leaves. Let $m_+$ be the number of the latter and $m_0$ the number of lone
+roots, so that $m = m_+ + m_0$, and let
+\begin{equation}
+	\label{eq:mv-stumps-leaves}
+	L_+ \coloneqq \sum_{t : |L(T_t)| > 1} |L(T_t)|,
+	\qquad
+	Q_+ \coloneqq \sum_{t : |L(T_t)| > 1} \sum_{\ell \in L(T_t)}
+	\vmu_\ell \vmu_\ell^\top
+\end{equation}
+be $L$ and $Q$ of \eqref{eq:mv-Lamf-count} without the lone roots. Take the
+residuals without the lone roots,
+\begin{equation}
+	\label{eq:mv-stumps-resid}
+	\vr_i \coloneqq \vyt_i - \sum_{t : |L(T_t)| > 1} g(\vx_i; T_t, M_t),
+\end{equation}
+and the statistics \eqref{eq:mv-precision-sum}--\eqref{eq:mv-suffstats-B} of
+all the datapoints together, as for a leaf that holds them all:
+\begin{equation}
+	\label{eq:mv-stumps-suffstats}
+	\mP_\bullet \coloneqq \sum_{i=1}^n \mP_i,
+	\qquad
+	\vB_\bullet \coloneqq \sum_{i=1}^n \mP_i \vr_i.
+\end{equation}
+
+\begin{prop}[Number of lone roots]
+	\label{prop:mv-num-trees}
+	Given the trees with decision nodes, their leaves, $\mLam$ and $\mLamf$,
+	the number of lone roots $m_0 \in \{0, \dots, \bar m - m_+\}$ has
+	distribution, with $m = m_+ + m_0 \ge 1$,
+	\begin{align}
+		\label{eq:mv-stumps-fc}
+		p(m_0 \mid \cdots)
+		 & \propto p(m) \binom{m}{m_0} p_{\mathrm{LR}}^{m_0} \cdot
+		m^{k L_+ / 2} \exp\left(-\frac{m}{2} \tr(\mLamf Q_+)\right)
+		\\
+		 & \quad \cdot
+		\left|I_k + \frac{m_0}{m} \mLamf^{-1} \mP_\bullet\right|^{-1/2}
+		\exp\left(\frac{1}{2} \vB_\bullet^\top
+		\left(\frac{m}{m_0} \mLamf + \mP_\bullet\right)^{-1} \vB_\bullet\right),
+		\notag
+	\end{align}
+	where the last line is $1$ for $m_0 = 0$. The total $\vc$ of the leaves
+	of the new lone roots is then
+	\begin{equation}
+		\label{eq:mv-stumps-total}
+		\vc \mid m_0, \cdots \sim
+		\N_k\left(V_\bullet \vB_\bullet, V_\bullet\right),
+		\qquad
+		V_\bullet^{-1} = \frac{m}{m_0} \mLamf + \mP_\bullet,
+	\end{equation}
+	and their leaves are $\vmu_j = \vc / m_0 + \vzeta_j - \bar\vzeta$, with
+	$\vzeta_1, \dots, \vzeta_{m_0}$ i.i.d.\
+	$\N_k(\mathbf{0}, (m \mLamf)^{-1})$ and $\bar\vzeta$ their mean.
+\end{prop}
+
+\begin{proof}
+	Keep the trees with decision nodes in their order. What is left to
+	specify the forest is $m_0$, which $m_0$ of the $m$ trees are the lone
+	roots, and their leaves. The joint density \eqref{eq:mv-joint} depends on
+	these through the following factors.
+	\begin{itemize}
+		\item The prior $p(m)$.
+		\item Each lone root contributes
+		      $p(T_t \mid \vs) = p_{\mathrm{LR}}$. By the symmetry of
+		      \eqref{eq:mv-joint} the density is the same wherever the lone
+		      roots are, so summing over their $\binom{m}{m_0}$ placements
+		      multiplies it by their number.
+		\item The leaves of the other trees have density
+		      \begin{equation}
+			      \prod_{t, \ell} \N_k\left(\vmu_\ell; \mathbf{0},
+			      (m \mLamf)^{-1}\right) \propto m^{k L_+ / 2}
+			      \exp\left(-\frac{m}{2} \tr(\mLamf Q_+)\right),
+		      \end{equation}
+		      which depends on $m_0$ through their precision
+		      $\mLamm = m \mLamf$.
+		\item The lone roots enter the likelihood through their total $\vc$
+		      alone, like the leaf of a single tree that is a lone root,
+		      with partial residuals \eqref{eq:mv-stumps-resid}. A priori
+		      $\vc \sim \N_k(\mathbf{0}, \frac{m_0}{m} \mLamf^{-1})$, so
+		      integrating it out is Proposition~\ref{prop:mv-marglik} with
+		      $\frac{m}{m_0} \mLamf$ in place of $\mLamm$, whose terms that
+		      depend on $m_0$, in
+		      \eqref{eq:mv-marglik-b}--\eqref{eq:mv-marglik-c}, are the log
+		      of the last line of \eqref{eq:mv-stumps-fc}. Without lone
+		      roots, $\vc = \mathbf{0}$ and they are absent.
+	\end{itemize}
+	The same substitution in Proposition~\ref{prop:mv-leaf} gives
+	\eqref{eq:mv-stumps-total}. Given $\vc$ the likelihood is constant, so
+	the leaves keep their prior, i.i.d.\ $\N_k(\mathbf{0}, (m \mLamf)^{-1})$,
+	conditional on their sum; the deviations of i.i.d.\ Gaussians from their
+	mean are independent of it, so they can be drawn apart.
+\end{proof}
+
+For the geometric prior \eqref{eq:mv-m-prior}, the first three factors of
+\eqref{eq:mv-stumps-fc} are a negative binomial in $m_0$, with mean about
+$m_+ p_{\mathrm{LR}} e^{-\gamma}$: the lone roots are a fixed fraction of
+the trees, so each sweep offers the tree moves a number of new trees to grow
+that is proportional to $m$. The count constraints of
+\S\ref{sec:mv-tree-prior} leave \eqref{eq:mv-stumps-fc} unchanged, since a
+lone root is always allowed.
+
+\paragraph{Order of the trees.}
+The draw sets how many lone roots there are, not where. A Gibbs update of the
+sequence of trees would also place them at random amongst the others; bartz
+does not, it keeps the $m$ trees first in its arrays, moving as few as it
+can. This leaves invariant the posterior of the trees as an unordered
+collection, but not as a sequence. The sweep over the trees
+(\S\ref{sec:mv-sample-leaves}) has then to treat them alike, visiting them
+in an order drawn uniformly at random at each sweep: in the order of
+storage, which tree is updated first would depend on the state.
+
+\paragraph{Schedule.}
+If all the trees are lone roots, as at initialisation,
+\eqref{eq:mv-stumps-fc} is $p(m) p_{\mathrm{LR}}^m$ times a factor that does
+not depend on $m$, which keeps few of them. The update comes last in the
+sweep, so the trees get the tree moves of the first sweep to grow before it.
+It can also be put off: \texttt{StepConfig.used\_trees\_on\_at} is the step
+from which it is enabled, with $m$ kept at its initial value before.
+
+\paragraph{At least one tree.}
+The prior leaves out $m = 0$ (\S\ref{sec:mv-num-trees-prior}) because
+without trees the tree moves have nothing to act on, and the only way out is
+a draw of $m_0 \ge 1$, which the last line of \eqref{eq:mv-stumps-fc} weighs
+by $|I_k + \mLamf^{-1} \mP_\bullet|^{-1/2}$ if the outcome is centred, so
+that $\vB_\bullet = \mathbf{0}$: a chain that gets there stays for long.
+
+\paragraph{Implementation.}
+$m$ is \texttt{Forest.used\_trees}, the trees in use being the first $m$ of
+the $\bar m$ in the arrays, and \texttt{Forest.used\_trees\_log\_prior} is the
+table of $\log p(m)$ for $m = 0, \dots, \bar m$, up to a constant, with
+$-\infty$ at $m = 0$. Without the table $m$ is fixed, and without
+\texttt{used\_trees} it is fixed at $\bar m$. The trees not in use are lone
+roots with zero leaves. The update is \texttt{step\_stumps} in
+\texttt{mcmcstep/\_step.py}:
+\begin{enumerate}
+	\item \texttt{stump\_total\_likelihood} computes $\mP_\bullet$ and
+	      $\vB_\bullet$, adding back the current lone roots to the running
+	      residuals, and \texttt{whiten\_likelihood} changes coordinates to
+	      $\vc = U \vu$ with $U^\top \mLamf U = I_k$ and
+	      $U^\top \mP_\bullet U = \diag \vd$, where the last line of
+	      \eqref{eq:mv-stumps-fc} factors over the components of
+	      $\tilde\vB = U^\top \vB_\bullet$ as
+	      $\prod_j (1 + \frac{m_0}{m} d_j)^{-1/2}
+		      \exp\bigl(\frac{1}{2} \tilde B_j^2 \frac{m_0}{m} /
+		      (1 + \frac{m_0}{m} d_j)\bigr)$, and the $u_j$ are independent
+	      in \eqref{eq:mv-stumps-total};
+	\item \texttt{stump\_count\_logits} evaluates the log of
+	      \eqref{eq:mv-stumps-fc} for all $m_0$, with $L_+$ and $Q_+$ from
+	      \texttt{leaf\_scatter}, each term as a difference from its value
+	      at the current $m_0$, to keep large terms from cancelling in
+	      single precision;
+	\item \texttt{sample\_stump\_leaves} draws the leaves of the new lone
+	      roots;
+	\item if $m$ decreases, \texttt{plan\_relocation} picks the trees with
+	      decision nodes to move in place of lone roots, and
+	      \texttt{relocate\_rows} moves their rows of
+	      \texttt{Forest.leaf\_indices} without copying the rest.
+\end{enumerate}
+\texttt{init} requires \texttt{random\_tree\_scan}, the random order of the
+sweep, together with the prior.
+
+%-----------------------------------------------------------------------------
 \section{Implementation pointers}
 \label{sec:impl-full}
 
@@ -1424,12 +1663,20 @@ variable uniformly at random.
 			                  power-of-two unit).
 			            \item \texttt{Forest.leaf\_tree} holds $\vmu_\ell$
 			                  in units of \texttt{Forest.leaf\_unit}.
+			            \item \texttt{Forest.used\_trees} is $m$, unset if
+			                  it is fixed at $\bar m$, the number of trees
+			                  in the arrays (\texttt{num\_trees} in
+			                  \texttt{init}); \texttt{Forest.used\_trees\_log\_prior}
+			                  is the table of $\log p(m)$, unset if $m$ is
+			                  fixed.
 			            \item \texttt{Forest.sum\_trees\_prior\_cov\_inv} is
-			                  $\mLamm / m$ with its prior, a \texttt{Wishart}
-			                  with \texttt{nu} $= \nu_\mu$ and \texttt{rate}
-			                  $= m \Psi_\mu$, or \texttt{nu} $=$ \texttt{rate}
-			                  $=$ \texttt{None} if $\mLamm$ is fixed; for
+			                  $\mLamf$ with its prior, a \texttt{Wishart}
+			                  with \texttt{nu} $= \nu_f$ and \texttt{rate}
+			                  $= \Psi_f$, or \texttt{nu} $=$ \texttt{rate}
+			                  $=$ \texttt{None} if $\mLamf$ is fixed; for
 			                  $k = 1$ it is the scalar $1/(m \smsq)$.
+			                  \texttt{leaf\_prior\_precision} computes
+			                  $\mLamm = m \mLamf$.
 			            \item \texttt{Forest.p\_propose\_grow} is the leaf
 			                  weight $w$ of \S\ref{sec:mv-grow}.
 			            \item \texttt{Forest.min\_points\_per\_decision\_node}
@@ -1455,6 +1702,11 @@ variable uniformly at random.
 			                  \texttt{StepConfig.augment} select the
 			                  schedule and the exact update of
 			                  \S\ref{sec:mv-sparse}.
+			            \item \texttt{StepConfig.random\_tree\_scan} selects
+			                  the random order of the tree sweep
+			                  (\S\ref{sec:mv-sample-leaves}).
+			            \item \texttt{StepConfig.used\_trees\_on\_at} sets
+			                  the schedule of \S\ref{sec:mv-num-trees}.
 		            \end{itemize}
 		      \item[\texttt{\_moves.py}] Tree topology, independent of the
 		            leaf model.
@@ -1468,8 +1720,9 @@ variable uniformly at random.
 		            \end{itemize}
 		      \item[\texttt{\_step.py}] The Gibbs sweep, leaf model, and
 		            noise model. \texttt{step} updates in order the latent
-		            outcomes, the trees, the leaf precision, the error
-		            precision, and the variable selection parameters.
+		            outcomes, the trees, the precision of the sum of
+		            trees, the error precision, the variable selection
+		            parameters, and the number of trees.
 		            \begin{itemize}
 			            \item Latent outcomes: \texttt{step\_z} draws from
 			                  \eqref{eq:mv-z-fc}.
@@ -1490,11 +1743,10 @@ variable uniformly at random.
 				                        and \texttt{compute\_likelihood\_ratio}
 				                        compute \eqref{eq:mv-lkratio-grow}.
 			                  \end{itemize}
-			            \item Leaf precision:
+			            \item Precision of the sum of trees:
 			                  \texttt{step\_sum\_trees\_prior\_cov\_inv} draws
-			                  $\mLamm / m$, i.e., from \eqref{eq:mv-Lamm-fc}
-			                  with the rate multiplied by $m$, with $L$ and
-			                  the leaf scatter from \texttt{leaf\_scatter}.
+			                  from \eqref{eq:mv-Lamf-fc}, with $L$ and $Q$
+			                  from \texttt{leaf\_scatter}.
 			            \item Error precision: \texttt{step\_error\_cov\_inv}
 			                  dispatches on the type of
 			                  \texttt{State.error\_cov\_inv} to
@@ -1517,10 +1769,13 @@ variable uniformly at random.
 			                  \texttt{sample\_s\_augmentation} draw from
 			                  \eqref{eq:mv-s-fc-aug}, \texttt{step\_theta}
 			                  from \eqref{eq:mv-theta-fc}.
+			            \item Number of trees: \texttt{step\_stumps} draws
+			                  from \eqref{eq:mv-stumps-fc} and
+			                  \eqref{eq:mv-stumps-total}.
 		            \end{itemize}
 	      \end{description}
 	\item[stochtree] Implements the univariate homoskedastic case with
-	      uniform split-variable prior.
+	      uniform split-variable prior and a fixed number of trees.
 	      \begin{itemize}
 		      \item \texttt{include/stochtree/leaf\_model.h}: closed-form
 		            derivations in the doxygen header.
@@ -1534,10 +1789,11 @@ variable uniformly at random.
 		            \eqref{eq:mv-leaf-fc}.
 		      \item \texttt{src/sampler.cpp}: acceptance / rejection logic.
 		      \item \texttt{include/stochtree/variance\_model.h}:
-		            \texttt{LeafNodeHomoskedasticVarianceModel} draws $\smsq$
-		            from the $k = 1$ case of \eqref{eq:mv-Lamm-fc}, with
-		            \texttt{sigma2\_leaf\_shape} $= \nu_\mu$ and
-		            \texttt{sigma2\_leaf\_scale} $= \psi_\mu$, despite the
+		            \texttt{LeafNodeHomoskedasticVarianceModel} draws the
+		            leaf variance $\smsq = 1/(m \mLamf)$ from the $k = 1$
+		            case of \eqref{eq:mv-Lamf-fc}, with
+		            \texttt{sigma2\_leaf\_shape} $= \nu_f$ and
+		            \texttt{sigma2\_leaf\_scale} $= \psi_f / m$, despite the
 		            documentation reading them as the shape and scale of the
 		            inverse gamma prior.
 	      \end{itemize}
