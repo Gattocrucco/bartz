@@ -45,6 +45,7 @@ from bartz._jaxext._jaxext import (
     jit_active,
     minimal_unsigned_arange,
     minimal_unsigned_dtype,
+    relocate_rows,
     sequential_vmap,
     sliced_map,
     split,

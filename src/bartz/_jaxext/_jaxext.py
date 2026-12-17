@@ -31,8 +31,9 @@ import re
 import sys
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
 from functools import partial, wraps
-from typing import Any, NamedTuple, ParamSpec, TypeVar
+from typing import Any, NamedTuple, ParamSpec, TypeVar, overload
 
 import jax
 from equinox import tree_at
@@ -71,7 +72,7 @@ from jaxtyping import (
 from jaxtyping import config as jaxtyping_config
 
 from bartz._jaxext._autobatch import vary, varying_axes
-from bartz._jaxext._equinox import Module
+from bartz._jaxext._equinox import Module, field
 from bartz._jaxext._jit import jit
 
 if sys.version_info >= (3, 13):
@@ -558,9 +559,10 @@ def vmap_max_rule(
 
 
 class InPlace(Module):
-    """An element of a batched array, that reads the whole array when indexed.
+    """An element of a batched array, that accesses the whole array when indexed.
 
-    It supports only indexing, see `sequential_vmap`.
+    It supports only indexing and `dynamic_update_slice_in_dim`, see
+    `sequential_vmap`.
     """
 
     array: Shaped[Array, ' batch *shape']
@@ -569,9 +571,17 @@ class InPlace(Module):
     index: Int32[Array, '']
     """The index of the element along the leading axis of `array`."""
 
+    slot: int = field(static=True)
+    """The position among the arguments passed in place."""
+
     def __getitem__(self, key: object) -> Shaped[Array, '...']:
         key = key if isinstance(key, tuple) else (key,)
         return self.array[(self.index, *key)]
+
+
+def is_in_place(x: object) -> TypeIs[InPlace]:
+    """Determine if `x` is an `InPlace`."""
+    return isinstance(x, InPlace)
 
 
 # the arguments are not typed with a `ParamSpec`, because jax passes them to the
@@ -582,7 +592,7 @@ def sequential_vmap(
     in_place: Callable[..., tuple[Array, ...] | Array] | None = None,
 ) -> Callable[..., _R]:
     """
-    Like `jax.custom_batching.sequential_vmap`, but with some arguments read in place.
+    Like `jax.custom_batching.sequential_vmap`, but with some arguments accessed in place.
 
     Parameters
     ----------
@@ -590,9 +600,11 @@ def sequential_vmap(
         The function to apply, with positional arguments only.
     in_place
         Takes the arguments of `f` and returns the arrays, or a tuple of
-        arrays, to read in place. "In place" means that instead of slicing the
-        array to pass it to `f`, the full unsliced array is wrapped as an
-        `InPlace` object that's passed to `f`.
+        arrays, to access in place. "In place" means that instead of slicing
+        the array to pass it to `f`, the full unsliced array is wrapped as an
+        `InPlace` object that's passed to `f`. Where `f` returns an `InPlace`,
+        updated with `dynamic_update_slice_in_dim` or not, the output is its
+        full array instead of a stack of elements.
 
     Returns
     -------
@@ -603,34 +615,34 @@ def sequential_vmap(
     The purpose of this function is to avoid redundant copies of arrays in the
     case where an argument to `f` is passed into a loop (e.g.,
     `lax.while_loop`) inside `f`, which forces the materialization of the slice
-    of the array.
+    of the array, or where `f` updates a small part of it.
     """
-    g = custom_vmap(f)
+    custom_vmap_f = custom_vmap(f)
 
-    @g.def_vmap
-    def rule(
+    def wrapped_in_place(args: tuple) -> tuple:
+        """Pick the arguments passed in place out of the tuple of all of them."""
+        if in_place is None:
+            return ()
+        else:
+            picked = in_place(*args)
+            return picked if isinstance(picked, tuple) else (picked,)
+
+    @custom_vmap_f.def_vmap
+    def custom_vmap_f_batching_rule(
         axis_size: int, in_batched: Sequence[PyTree[bool]], *args: Any
     ) -> tuple[_R, PyTree[bool]]:
         in_batched = tuple(in_batched)
         if axis_size == 0:
             # shortcut because `InPlace` does not support empty batch axis, so
-            # `lax.map`'s own shortcut would not work on our wrapped function
+            # `lax.scan`'s own shortcut would not work on our wrapped function
             in_axes = tree.map(lambda batched: 0 if batched else None, in_batched)
             out = vmap(f, in_axes=in_axes)(*args)
             return out, tree.map(lambda _: True, out)
 
-        def wrapped_in_place(args: tuple) -> PyTree:
-            # `tree_at` passes the arguments as one tuple, `in_place` takes
-            # them apart like `f`
-            assert in_place is not None
-            return in_place(*args)
-
-        if in_place is not None:
-            # the arrays read in place are not sliced
-            in_place_batched = wrapped_in_place(in_batched)
-            in_batched = tree_at(
-                wrapped_in_place, in_batched, replace_fn=lambda _: False
-            )
+        # extract arguments to be wrapped as `InPlace`, and mark them as not vmapped
+        args_in_place = wrapped_in_place(args)
+        in_batched_in_place = wrapped_in_place(in_batched)
+        in_batched = tree_at(wrapped_in_place, in_batched, replace_fn=lambda _: False)
 
         # flatten everything and extract vmapped arguments
         args_leaves, args_treedef = tree.flatten(args)
@@ -642,9 +654,10 @@ def sequential_vmap(
         ]
 
         def apply(
+            args_in_place: tuple[Array, ...],
             index_and_vmapped_args: tuple[Int32[Array, ''], Sequence[Array]],
-        ) -> _R:
-            """Apply `InPlace` where needed, then call `f`."""
+        ) -> tuple[tuple[Array, ...], _R]:
+            """Call `f` wrapping the inputs with `InPlace` and unwrap the outputs."""
             index, flat_vmapped_args_at = index_and_vmapped_args
 
             # re-insert unvmapped arguments and unflatten
@@ -658,21 +671,60 @@ def sequential_vmap(
             )
 
             # apply `InPlace` where `in_place` indicates to do so
-            if in_place is not None:
-                views = tree.map(
-                    lambda x, batched: InPlace(x, index) if batched else x,
-                    wrapped_in_place(args),
-                    in_place_batched,
+            views = tuple(
+                InPlace(x, index, slot) if batched else x
+                for slot, (x, batched) in enumerate(
+                    zip(args_in_place, in_batched_in_place, strict=True)
                 )
-                args_at = tree_at(wrapped_in_place, args_at, views)
+            )
+            args_at = tree_at(wrapped_in_place, args_at, views)
 
             # call `f`
-            return f(*args_at)
+            out = f(*args_at)
 
-        out = lax.map(apply, (jnp.arange(axis_size), flat_vmapped_args))
+            # extract the InPlace objects from the output
+            flat_out_in_place = [
+                x for x in tree.leaves(out, is_leaf=is_in_place) if is_in_place(x)
+            ]
+
+            # map the input position of each InPlace to the wrapped array in the output
+            out_in_place_map = {view.slot: view.array for view in flat_out_in_place}
+
+            # check no wrapped array is returned in multiple places in the output
+            assert len(out_in_place_map) == len(flat_out_in_place), (
+                'two views of the same array'
+            )
+
+            # list all arrays that were wrapped as InPlace, keeping the output
+            # version if present
+            flat_inout_in_place = tuple(
+                out_in_place_map.get(slot, x) for slot, x in enumerate(args_in_place)
+            )
+
+            # fill all the InPlace objects in the output tree with `None`
+            out_w_dummy_in_place = tree.map(
+                lambda x: tree.map(lambda _: None, x) if is_in_place(x) else x,
+                out,
+                is_leaf=is_in_place,
+            )
+
+            # return all the InPlace arrays separately
+            return flat_inout_in_place, out_w_dummy_in_place
+
+        flat_inout_in_place, out_w_dummy_in_place = lax.scan(
+            apply, args_in_place, (jnp.arange(axis_size), flat_vmapped_args)
+        )
+
+        # replace each InPlace wrapper in the output with its array
+        out = tree.map(
+            lambda x: flat_inout_in_place[x.slot] if is_in_place(x) else x,
+            out_w_dummy_in_place,
+            is_leaf=is_in_place,
+        )
+
         return out, tree.map(lambda _: True, out)
 
-    return g
+    return custom_vmap_f
 
 
 def variable_length_scan(
@@ -846,12 +898,30 @@ def dynamic_slice_in_dim(
     return take(x, start)
 
 
+@overload
+def dynamic_update_slice_in_dim(
+    x: InPlace,
+    update: Shaped[Array, '...'],
+    start: Integer[Array, ''] | int,
+    axis: int = ...,
+) -> InPlace: ...
+
+
+@overload
 def dynamic_update_slice_in_dim(
     x: Shaped[Array, '...'],
     update: Shaped[Array, '...'],
     start: Integer[Array, ''] | int,
+    axis: int = ...,
+) -> Shaped[Array, '...']: ...
+
+
+def dynamic_update_slice_in_dim(
+    x: Shaped[Array, '...'] | InPlace,
+    update: Shaped[Array, '...'],
+    start: Integer[Array, ''] | int,
     axis: int = 0,
-) -> Shaped[Array, '...']:
+) -> Shaped[Array, '...'] | InPlace:
     """
     Like `jax.lax.dynamic_update_slice_in_dim`, but still a slice update under `jax.vmap`.
 
@@ -862,7 +932,7 @@ def dynamic_update_slice_in_dim(
     Parameters
     ----------
     x
-        The array to update.
+        The array to update, or an `InPlace` to update within its whole array.
     update
         The values to write, with the shape of `x` but for the length along
         `axis`.
@@ -904,7 +974,15 @@ def dynamic_update_slice_in_dim(
                 update = jnp.broadcast_to(update, (axis_size, *update.shape))
             return dynamic_update_slice_in_dim(x, update, start, axis + 1), True
 
-    return put(x, update, start)
+    if is_in_place(x):
+        # the element is at `x.index` along the leading axis of the whole
+        # array; jax wants the indices that are arrays to have the same type
+        start = jnp.asarray(start, x.index.dtype)
+        starts = tuple(start if i == axis else 0 for i in range(update.ndim))
+        array = lax.dynamic_update_slice(x.array, update[None, ...], (x.index, *starts))
+        return replace(x, array=array)
+    else:
+        return put(x, update, start)
 
 
 def variable_length_update(
@@ -1057,6 +1135,124 @@ def update_blocks(
 
     loop = lax.while_loop(cond, body, BlocksLoopState(jnp.int32(0), state, ys))
     return loop.carry, loop.ys
+
+
+def relocate_rows(
+    x: Shaped[Array, ' num *shape'],
+    dest: Integer[Array, ' num'],
+    start: Integer[Array, ''],
+    stop: Integer[Array, ''],
+) -> Shaped[Array, ' num *shape']:
+    """
+    Move a range of rows of an array to other rows, zeroing the range.
+
+    The semantics are given by this Python implementation, with a numpy
+    array::
+
+        def relocate_rows(x, dest, start, stop):
+            for i in range(start, stop):
+                x[dest[i]] = x[i]
+                x[i] = 0
+            return x
+
+    The number of iterations is set at run time, so the cost scales with the
+    length of the range, and `x` is overwritten row by row without copying it.
+
+    Parameters
+    ----------
+    x
+        The array to update.
+    dest
+        The row each row moves to, read only in the range. If it is not a valid
+        row index, the result is unspecified. A row that is its own destination
+        is zeroed without moving it.
+    start
+    stop
+        The range of rows to move, empty if ``stop <= start``.
+
+    Returns
+    -------
+    `x` with the rows moved.
+
+    Notes
+    -----
+    Under `jax.vmap`, a loop condition that differs across the batch would make
+    jax copy the whole array at each iteration, to select between the old and
+    the new one. So on gpu the loop runs up to the longest range in the batch,
+    and on cpu, where it is faster, the elements of the batch are processed one
+    at a time.
+    """
+    return lax.platform_dependent(
+        x, dest, start, stop, cpu=relocate_rows_in_series, cuda=relocate_rows_at_once
+    )
+
+
+def relocate_rows_at_once(
+    x: Shaped[Array, ' num *shape'],
+    dest: Integer[Array, ' num'],
+    start: Integer[Array, ''],
+    stop: Integer[Array, ''],
+) -> Shaped[Array, ' num *shape']:
+    """Implement `relocate_rows`, moving a row of each element of a batch at a time."""
+    num, *_ = x.shape
+    first = jnp.clip(start, 0, num).astype(jnp.int32)
+    last = jnp.clip(stop, first, num)
+
+    # up to the longest range in a vmap batch, to keep the loop condition
+    # unbatched
+    length = vmap_max(last - first)
+
+    def cond(
+        loop: tuple[Int32[Array, ''], Shaped[Array, ' num *shape']],
+    ) -> Bool[Array, '']:
+        offset, _ = loop
+        return offset < length
+
+    def body(
+        loop: tuple[Int32[Array, ''], Shaped[Array, ' num *shape']],
+    ) -> tuple[Int32[Array, ''], Shaped[Array, ' num *shape']]:
+        offset, x = loop
+        i = first + offset
+        in_range = i < last
+        i = jnp.minimum(i, num - 1)
+        row = x[i, ...]
+        # past the range the writes are out of bounds, so they are dropped
+        x = x.at[jnp.where(in_range, dest[i], num), ...].set(row, mode='drop')
+        x = x.at[jnp.where(in_range, i, num), ...].set(0, mode='drop')
+        return offset + 1, x
+
+    _, x = lax.while_loop(cond, body, (jnp.int32(0), x))
+    return x
+
+
+@partial(sequential_vmap, in_place=lambda x, _dest, _start, _stop: x)
+def relocate_rows_in_series(
+    x: Shaped[Array, ' num *shape'] | InPlace,
+    dest: Integer[Array, ' num'],
+    start: Integer[Array, ''],
+    stop: Integer[Array, ''],
+) -> Shaped[Array, ' num *shape'] | InPlace:
+    """Implement `relocate_rows`, processing the elements of a batch one at a time."""
+    (num,) = dest.shape
+
+    def cond(
+        loop: tuple[Int32[Array, ''], Shaped[Array, ' num *shape'] | InPlace],
+    ) -> Bool[Array, '']:
+        i, _ = loop
+        return i < jnp.minimum(stop, num)
+
+    def body(
+        loop: tuple[Int32[Array, ''], Shaped[Array, ' num *shape'] | InPlace],
+    ) -> tuple[Int32[Array, ''], Shaped[Array, ' num *shape'] | InPlace]:
+        i, x = loop
+        row = x[i, ...][None, ...]
+        x = dynamic_update_slice_in_dim(x, row, dest[i])
+        x = dynamic_update_slice_in_dim(x, jnp.zeros_like(row), i)
+        return i + 1, x
+
+    first = jnp.maximum(start, 0).astype(jnp.int32)
+    _, x = lax.while_loop(cond, body, (first, x))
+    return x
 
 
 # WORKAROUND(beartype<=0.23.1): beartype rejects generic NamedTuple hints
