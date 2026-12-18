@@ -920,6 +920,52 @@ def parse_used_trees(
         return error_if(used_trees, bad, f'used_trees must be in [0, {num_trees}]')
 
 
+def parse_used_trees_log_prior(
+    log_prior: Float32[ArrayLike, ' num_trees_plus_1'] | None,
+    used_trees: Int32[Array, ''] | None,
+    num_trees: int,
+    random_tree_scan: bool,
+) -> Float32[Array, ' num_trees_plus_1'] | None:
+    """Check `used_trees_log_prior` and the options it requires, and exclude 0 trees."""
+    if log_prior is None:
+        return None
+    log_prior = jnp.asarray(log_prior, jnp.float32)
+    if used_trees is None:
+        msg = (
+            '`used_trees_log_prior` requires `used_trees`, the initial number of '
+            'trees in use'
+        )
+    elif not random_tree_scan:
+        msg = '`used_trees_log_prior` requires `random_tree_scan=True`'
+    elif log_prior.shape != (num_trees + 1,):
+        msg = (
+            f'{log_prior.shape=} is not ({num_trees + 1},), one more than {num_trees=}'
+        )
+    else:
+        log_prior = log_prior.at[0].set(-jnp.inf)
+        return error_if(
+            log_prior,
+            jnp.any(jnp.isnan(log_prior) | jnp.isposinf(log_prior))
+            | jnp.isneginf(log_prior[used_trees]),
+            'used_trees_log_prior must be finite or -inf, and finite at used_trees',
+        )
+    raise ValueError(msg)
+
+
+def parse_used_trees_on_at(
+    on_at: int | Integer[ArrayLike, ''] | None,
+    log_prior: Float32[Array, ' num_trees_plus_1'] | None,
+) -> Int32[Array, ''] | None:
+    """Default `used_trees_on_at` to 0, and check it comes with a prior."""
+    if log_prior is None:
+        if on_at is not None:
+            msg = '`used_trees_on_at` requires `used_trees_log_prior`'
+            raise ValueError(msg)
+        return None
+    else:
+        return jnp.asarray(0 if on_at is None else on_at, jnp.int32)
+
+
 def parse_parallel_block_size(
     parallel_block_size: int | None, num_trees: int
 ) -> int | None:
@@ -986,6 +1032,33 @@ def make_p_nonterminal(
 
 
 @forbid_x64
+def make_num_trees_prior(
+    *, num_trees: int, cost: FloatLike = 0.1
+) -> Float32[Array, ' {num_trees}+1']:
+    """Prepare the `used_trees_log_prior` argument to `init`.
+
+    It is a geometric distribution on the number of trees in use:
+
+        P(trees) ∝ exp(-cost * trees),     with 1 <= trees <= num_trees
+
+    Parameters
+    ----------
+    num_trees
+        The maximum number of trees.
+    cost
+        How much each tree takes off the log prior probability. A tree stays
+        in use if it adds about as much to the log likelihood, however many
+        the trees are; a lower cost gives more trees.
+
+    Returns
+    -------
+    The log prior probability of each number of trees from 0 to `num_trees`, not normalized.
+    """
+    trees = jnp.arange(num_trees + 1, dtype=float)
+    return jnp.where(trees > 0, -cost * trees, -jnp.inf)
+
+
+@forbid_x64
 @float32_matmuls
 def init(
     *,
@@ -996,6 +1069,8 @@ def init(
     max_split: UInt[ArrayLike, ' p'],
     num_trees: int,
     used_trees: int | Integer[ArrayLike, ''] | None = None,
+    used_trees_log_prior: Float32[ArrayLike, ' num_trees_plus_1'] | None = None,
+    used_trees_on_at: int | Integer[ArrayLike, ''] | None = None,
     check_num_trees: bool = True,
     p_nonterminal: Float32[ArrayLike, ' d'],
     sum_trees_prior_cov_inv: Wishart,
@@ -1056,6 +1131,18 @@ def init(
         The initial number of trees. If not specified, the number of trees is
         fixed at `num_trees`. For best performance, leave this unset when the
         number of trees is fixed.
+    used_trees_log_prior
+        The logarithm of the prior probability of each number of trees in use,
+        from 0 to `num_trees`, not normalized; use `make_num_trees_prior` for
+        a default. The first entry is ignored, there is always at least one
+        tree in use. If specified, `step` samples the number of trees in use,
+        starting from `used_trees`. This requires `random_tree_scan`. With a
+        minimum number of datapoints per node, it is the prior before the
+        restriction to the trees that satisfy it, which moves it towards fewer
+        trees.
+    used_trees_on_at
+        After how many MCMC steps to start sampling the number of trees in
+        use; right away if not specified.
     check_num_trees
         Whether to raise an error if `used_trees` is specified and `num_trees`
         is not a multiple of 8, such that the trees divide into equal blocks.
@@ -1182,7 +1269,8 @@ def init(
     ------
     ValueError
         If arguments unused in binary regression are set, if `num_trees` fails
-        the check enabled by `check_num_trees`, or if a block size is invalid.
+        the check enabled by `check_num_trees`, if a block size is invalid, or
+        if the options required by `used_trees_log_prior` are not set.
 
     Notes
     -----
@@ -1213,6 +1301,10 @@ def init(
     p_nonterminal = parse_p_nonterminal(p_nonterminal)
 
     used_trees = parse_used_trees(used_trees, num_trees)
+    used_trees_log_prior = parse_used_trees_log_prior(
+        used_trees_log_prior, used_trees, num_trees, random_tree_scan
+    )
+    used_trees_on_at = parse_used_trees_on_at(used_trees_on_at, used_trees_log_prior)
 
     # process arguments that change depending on outcome type
     is_binary, kshape, error_cov_inv, binary_indices = init_shape_shifting_parameters(
@@ -1344,7 +1436,7 @@ def init(
                 blocked_vars=get_blocked_vars(filter_splitless_vars, max_split),
                 max_split=max_split,
                 used_trees=_lazy_from_array(used_trees),
-                used_trees_log_prior=None,
+                used_trees_log_prior=used_trees_log_prior,
                 grow_prop_count=lazy(jnp.zeros, (), int),
                 grow_acc_count=lazy(jnp.zeros, (), int),
                 prune_prop_count=lazy(jnp.zeros, (), int),
@@ -1396,7 +1488,7 @@ def init(
             config=StepConfig(
                 steps_done=jnp.int32(0),
                 sparse_on_at=asarray_or_none(sparse_on_at),
-                used_trees_on_at=None,
+                used_trees_on_at=used_trees_on_at,
                 sequential_unroll=sequential_unroll,
                 sequential_block_size=parse_sequential_block_size(
                     sequential_block_size

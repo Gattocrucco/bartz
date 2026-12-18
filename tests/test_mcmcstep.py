@@ -106,6 +106,7 @@ from bartz.mcmcstep import (
     Wishart,
     _state,
     init,
+    make_num_trees_prior,
     make_p_nonterminal,
     step,
 )
@@ -3085,6 +3086,97 @@ class TestUsedTrees:
             init(**kw, used_trees=16, parallel_block_size=block_size)
         with pytest.raises(ValueError, match='not positive'):
             init(**kw, used_trees=16, sequential_block_size=block_size)
+
+
+# number of trees for the tests of `step_stumps`, shared to reuse compiled code
+STUMPS_NUM_TREES = 16
+
+
+def stumps_init_kw(key: Key[Array, ''], case: str) -> dict:
+    """Arguments to `init` to sample the number of trees in use.
+
+    The cases are those of `case_init_kw`, plus 'error_scales', a multivariate
+    outcome with a separate error scale per component, 'missing', and 'narrow'
+    with leaves in half precision. About half of the trees are lone roots a
+    priori.
+    """
+    extra: dict
+    if case == 'narrow':
+        kw = case_init_kw(key, 'plain')
+        extra = dict(leaf_dtype=jnp.float16)
+    elif case == 'error_scales':
+        kw = case_init_kw(key, 'multivariate')
+        k, n = kw['y'].shape
+        extra = dict(error_scale=jnp.linspace(0.5, 2.0, k * n).reshape(k, n))
+    elif case == 'missing':
+        kw = case_init_kw(key, 'plain')
+        (n,) = kw['y'].shape
+        extra = dict(missing=jnp.arange(n) % 3 == 0)
+    else:
+        kw = case_init_kw(key, case)
+        extra = {}
+
+    # a prior without a pattern, that excludes a number of trees
+    num_trees = jnp.arange(STUMPS_NUM_TREES + 1.0)
+    log_prior = jnp.sin(num_trees) - 0.1 * num_trees
+    log_prior = log_prior.at[5].set(-jnp.inf)
+
+    return dict(
+        kw,
+        **extra,
+        num_trees=STUMPS_NUM_TREES,
+        used_trees=10,
+        used_trees_log_prior=log_prior,
+        random_tree_scan=True,
+        p_nonterminal=jnp.full(4, 0.5),
+    )
+
+
+def test_make_num_trees_prior() -> None:
+    """Each tree in use costs the same in log prior, and there is at least one."""
+    log_prior = make_num_trees_prior(num_trees=4, cost=0.5)
+    assert log_prior.dtype == jnp.float32
+    assert_array_equal(log_prior, jnp.array([-jnp.inf, -0.5, -1.0, -1.5, -2.0]))
+    default = make_num_trees_prior(num_trees=4)
+    assert_close_matrices(jnp.diff(default[1:]), jnp.full(3, -0.1), rtol=1e-6)
+
+
+class TestStepStumps:
+    """Test `step_stumps`, the update of the number of trees in use."""
+
+    def test_init_rejects(self, keys: split) -> None:
+        """`init` checks the prior on the number of trees and what it requires."""
+        kw = stumps_init_kw(keys.pop(), 'plain')
+        log_prior = kw['used_trees_log_prior']
+
+        def check(
+            error: type[Exception] | tuple[type[Exception], ...],
+            match: str,
+            **kwargs: object,
+        ) -> None:
+            bad_kw: dict = dict(copy_arrays(kw), **kwargs)
+            with pytest.raises(error, match=match):
+                init(**bad_kw)
+
+        check(ValueError, r'requires `used_trees`', used_trees=None)
+        check(ValueError, r'random_tree_scan', random_tree_scan=False)
+        check(ValueError, r'is not \(17,\)', used_trees_log_prior=log_prior[:-1])
+        check(
+            ValueError,
+            r'requires `used_trees_log_prior`',
+            used_trees_log_prior=None,
+            used_trees_on_at=5,
+        )
+        for bad in jnp.nan, jnp.inf:
+            check(
+                EQX_RUNTIME_ERRORS,
+                r'finite or -inf',
+                used_trees_log_prior=log_prior.at[3].set(bad),
+            )
+        assert jnp.isneginf(log_prior[5])
+        check(EQX_RUNTIME_ERRORS, r'finite at used_trees', used_trees=5)
+        assert jnp.isfinite(log_prior[0])
+        check(EQX_RUNTIME_ERRORS, r'finite at used_trees', used_trees=0)
 
 
 def one_bin_init_kw(key: Key[Array, ''], n: int) -> dict:
