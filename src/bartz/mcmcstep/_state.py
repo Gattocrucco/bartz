@@ -841,8 +841,13 @@ def init_shape_shifting_parameters(
             'continuous regression requires a dense Wishart error_cov_inv prior'
         )
         rate = error_cov_inv.rate
-        assert rate is not None
-        assert rate.shape == 2 * kshape
+        if rate is None:
+            warn(
+                '`error_cov_inv` has no prior, so the error precision is held '
+                'fixed at its initial value'
+            )
+        else:
+            assert rate.shape == 2 * kshape
         assert error_cov_inv.value.shape == 2 * kshape
 
     assert y.shape[:-1] == kshape
@@ -2003,10 +2008,10 @@ def concretize_lazy_array(
     x: Shaped[_LazyArray, '*shape'], sharding: NamedSharding | None
 ) -> Shaped[Array, '*shape']:
     """Create an array from an abstract spec on the appropriate devices."""
-    x = x()
+    array = x()
     if sharding is not None:
-        x = lax.with_sharding_constraint(x, sharding)
-    return x
+        array = lax.with_sharding_constraint(array, sharding)
+    return array
 
 
 def all_none_or_not_none(*args: object) -> bool:

@@ -29,6 +29,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
 from itertools import product
+from pathlib import Path
 from typing import Literal
 from warnings import catch_warnings, simplefilter
 
@@ -55,7 +56,7 @@ from jax.scipy.linalg import solve_triangular as library_solve_triangular  # noq
 from jax.sharding import AxisType, Mesh, PartitionSpec
 from jax.typing import DTypeLike
 from jaxtyping import Array, Bool, Float, Float32, Int32, Key, PyTree, Shaped
-from pytest_subtests import SubTests
+from pytest import Subtests  # noqa: PT013
 from scipy.special import ndtr as scipy_ndtr
 from scipy.stats import anderson_ksamp, ks_1samp, truncnorm
 from scipy.stats import invgamma as scipy_invgamma
@@ -71,6 +72,7 @@ from bartz._jaxext import (
     dynamic_update_slice_in_dim,
     equal_shards,
     forbid_x64,
+    get_available_cpu_count,
     get_cpu_thread_count,
     get_default_devices,
     get_device_count,
@@ -87,7 +89,11 @@ from bartz._jaxext import (
     variable_length_update,
     vmap_max,
 )
-from bartz._jaxext._jaxext import relocate_rows_at_once, relocate_rows_in_series
+from bartz._jaxext._jaxext import (
+    get_cgroup_cpu_quota,
+    relocate_rows_at_once,
+    relocate_rows_in_series,
+)
 from bartz._jaxext._linalg import cholesky_unrolled, solve_triangular_unrolled
 from bartz._jaxext.random import categorical, loggamma, poisson
 from bartz._jaxext.random._poisson import NUM_TERMS, poisson_from_normal
@@ -253,7 +259,7 @@ class TestAutoBatch:
         assert nbatches == 1
         assert jnp.all(y == x)
 
-    def test_reduction_basic(self, keys: split, subtests: SubTests) -> None:
+    def test_reduction_basic(self, keys: split, subtests: Subtests) -> None:
         """Check that reduction produces the expected result."""
         # use an internal loop instead of pytest.mark.parametrize because there
         # are too many combinations of parameters
@@ -522,10 +528,8 @@ class TestJaxPatches:
 
     def test_invgamma_missing(self) -> None:
         """Check that jax does not implement the inverse gamma distribution."""
-        with pytest.raises(ImportError, match=r'gammainccinv'):
-            from jax.scipy.special import gammainccinv  # noqa: PLC0415, F401  # ty: ignore[unresolved-import]
         with pytest.raises(ImportError, match=r'invgamma'):
-            from jax.scipy.stats import invgamma  # noqa: PLC0415, F401  # ty: ignore[unresolved-import]
+            from jax.scipy.stats import invgamma  # noqa: PLC0415, F401  # ty: ignore[missing-module-member]
 
     def test_invgamma_correct(self, keys: split) -> None:
         """Compare my implementation of invgamma against scipy's."""
@@ -581,7 +585,7 @@ class TestTruncatedNormalOneSided:
 
         loop_keys = keys.pop(n_loops)
 
-        platform = loop_keys.device.platform  # ty: ignore[unresolved-attribute]
+        platform = loop_keys.device.platform  # ty: ignore[missing-union-attribute]
         clip = platform == 'gpu'
 
         @jit
@@ -661,7 +665,7 @@ class TestLoggamma:
         'alpha', [1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5]
     )
     def test_distribution(
-        self, keys: split, alpha: float, dtype: DTypeLike, subtests: SubTests
+        self, keys: split, alpha: float, dtype: DTypeLike, subtests: Subtests
     ) -> None:
         """Check the samples follow log-Gamma(alpha, 1) against a cdf and a sample."""
         nsamples = 100_000  # tested up to 100M
@@ -691,7 +695,7 @@ class TestLoggamma:
     @pytest.mark.parametrize('dtype', [jnp.float16, jnp.bfloat16])
     @pytest.mark.parametrize('alpha', [1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1])
     def test_distribution_low_precision(
-        self, keys: split, dtype: DTypeLike, alpha: float, subtests: SubTests
+        self, keys: split, dtype: DTypeLike, alpha: float, subtests: Subtests
     ) -> None:
         """Like `test_distribution` but for the low-precision float16/bfloat16.
 
@@ -777,7 +781,7 @@ class TestPoisson:
     # coarser float lattice, so it is the largest lambda_ with an exact pmf
     @pytest.mark.parametrize('lambda_', [0.05, 0.5, 5.0, 7.0, 20.0, 1e3, 1e5, 2.0**24])
     def test_distribution(
-        self, keys: split, lambda_: float, x64: bool, subtests: SubTests
+        self, keys: split, lambda_: float, x64: bool, subtests: Subtests
     ) -> None:
         """Check the samples follow Poisson(lambda_) against the cdf and a sample."""
         nsamples = self.nsamples
@@ -873,7 +877,7 @@ class TestPoisson:
             poisson(keys.pop(), jnp.ones(5), shape)
 
     @pytest.mark.parametrize('lambda_', [0.1, 0.5, 2.0, 5.0, 20.0, 1e3, 2.0**24])
-    def test_derivative(self, keys: split, lambda_: float, subtests: SubTests) -> None:
+    def test_derivative(self, keys: split, lambda_: float, subtests: Subtests) -> None:
         """Averaged sample derivatives estimate derivatives of moments.
 
         Single-sample derivatives of a discrete variable are meaningless; the
@@ -1108,7 +1112,7 @@ def make_broken_replicated_array(
 def test_make_broken_replicated_array() -> None:
     """Test `make_broken_replicated_array`."""
     nd = get_device_count()
-    if nd < 2:  # branch covered in single jax cpu test config
+    if nd < 2:  # pragma: no cover, too few devices
         pytest.skip('Requires at least 2 devices')
     mesh = make_mesh(
         (nd,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()
@@ -1128,7 +1132,7 @@ def test_make_broken_replicated_array() -> None:
 def test_equal_shards(equal: bool, replicated: bool) -> None:
     """Test `_jaxext.equal_shards`."""
     nd = get_device_count()
-    if nd < 2:  # branch covered in single jax cpu test config
+    if nd < 2:  # pragma: no cover, too few devices
         pytest.skip('Requires at least 2 devices')
 
     # define mesh
@@ -1187,6 +1191,54 @@ def test_get_cpu_thread_count_without_cpu(monkeypatch: pytest.MonkeyPatch) -> No
     assert get_cpu_thread_count() is None
 
 
+@pytest.mark.parametrize(
+    ('files', 'quota'),
+    [
+        ({}, None),  # no cgroup cpu controller
+        ({'cpu.max': '1728000 100000\n'}, 17.28),
+        ({'cpu.max': 'max 100000\n'}, None),
+        (
+            {'cpu/cpu.cfs_quota_us': '250000\n', 'cpu/cpu.cfs_period_us': '100000\n'},
+            2.5,
+        ),
+        ({'cpu/cpu.cfs_quota_us': '-1\n', 'cpu/cpu.cfs_period_us': '100000\n'}, None),
+        # v2 takes precedence over v1
+        (
+            {
+                'cpu.max': '100000 100000\n',
+                'cpu/cpu.cfs_quota_us': '250000\n',
+                'cpu/cpu.cfs_period_us': '100000\n',
+            },
+            1.0,
+        ),
+    ],
+)
+def test_get_cgroup_cpu_quota(
+    tmp_path: Path, files: dict[str, str], quota: float | None
+) -> None:
+    """Check reading the cpu quota from cgroup v2 and v1 files."""
+    for name, content in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(content)
+    assert get_cgroup_cpu_quota(tmp_path) == quota
+
+
+@pytest.mark.parametrize(
+    ('quota', 'count'), [(None, 8), (100.0, 8), (2.5, 3), (2.0, 2), (0.3, 1)]
+)
+def test_get_available_cpu_count(
+    monkeypatch: pytest.MonkeyPatch, quota: float | None, count: int
+) -> None:
+    """Check the cgroup quota, rounded up, caps the cpus in the affinity mask."""
+    monkeypatch.setattr('os.process_cpu_count', lambda: 8, raising=False)
+    monkeypatch.setattr(
+        'os.sched_getaffinity', lambda _pid: set(range(8)), raising=False
+    )
+    monkeypatch.setattr('bartz._jaxext._jaxext.get_cgroup_cpu_quota', lambda: quota)
+    assert get_available_cpu_count() == count
+
+
 def count_up_to_vmap_max(n: Int32[Array, '']) -> Int32[Array, '']:
     """Count up to `n` with a loop of `vmap_max(n)` iterations."""
     bound = vmap_max(n)
@@ -1237,7 +1289,7 @@ class TestVmapMax:
     def test_shard_map(self) -> None:
         """It works under vmap within `shard_map`, without collectives."""
         nd = get_device_count()
-        if nd < 2:  # branch covered in single jax cpu test config
+        if nd < 2:  # pragma: no cover, too few devices
             pytest.skip('Requires at least 2 devices')
         mesh = make_mesh(
             (2,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()[:2]
@@ -1510,7 +1562,7 @@ class TestVariableLengthScan:
     def test_shard_map(self, keys: split) -> None:
         """It works under vmap within `shard_map`."""
         nd = get_device_count()
-        if nd < 2:  # branch covered in single jax cpu test config
+        if nd < 2:  # pragma: no cover, too few devices
             pytest.skip('Requires at least 2 devices')
         mesh = make_mesh(
             (2,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()[:2]
@@ -1790,7 +1842,7 @@ class TestVariableLengthUpdate:
 
     def test_shard_map(self, keys: split) -> None:
         """It works under vmap within `shard_map`."""
-        if get_device_count() < 2:  # branch covered in single jax cpu test config
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('Requires at least 2 devices')
         mesh = make_mesh(
             (2,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()[:2]

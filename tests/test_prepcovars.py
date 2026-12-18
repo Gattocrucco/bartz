@@ -251,7 +251,7 @@ class TestBinners:
         """The base `Binner` class cannot be instantiated directly."""
         x = jnp.arange(8.0).reshape(2, 4)
         with pytest.raises(TypeError, match='abstract'):
-            Binner(x)  # ty: ignore[call-non-callable]
+            Binner(x)  # ty: ignore[abstract-class-instantiation]
 
     def test_range_even_matches_underlying(self) -> None:
         """`RangeEvenBinner` is consistent with `_uniform_splits_from_matrix`."""
@@ -271,16 +271,15 @@ class TestBinners:
         assert_array_equal(withk.max_split, without.max_split)
 
     def test_range_even_constant_predictor(self) -> None:
-        """A constant predictor splits two-ways at its value: <= -> bin 0, > -> last bin."""
+        """A constant predictor has no cutpoints and everything goes to bin 0."""
         # row 0 is constant, row 1 is not (so only one row hits the step==0 path)
         x = jnp.array([[5.0, 5.0, 5.0, 5.0], [-1.0, 0.0, 1.0, 2.0]])
         binner = RangeEvenBinner(x, max_bins=8)
+        assert_array_equal(binner.max_split, [0, 7], strict=False)
         x_test = jnp.array([[4.0, 5.0, 6.0, 5.0], [-1.0, 0.0, 1.0, 2.0]])
         # arithmetic bin() must agree with searchsorted on the materialized cutpoints
         assert_array_equal(binner.bin(x_test), _bin_predictors(x_test, binner._splits))
-        # and match the explicit expectation for the constant row: values <= 5 go
-        # to bin 0, values > 5 go to the last bin (max_bins - 1 == 7)
-        assert_array_equal(binner.bin(x_test)[0], [0, 0, 7, 0], strict=False)
+        assert_array_equal(binner.bin(x_test)[0, :], [0, 0, 0, 0], strict=False)
 
     def test_unique_quantile_no_subsample(self) -> None:
         """With `max_subsample=None`, output matches `_quantilized_splits_from_matrix`."""

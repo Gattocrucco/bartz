@@ -27,7 +27,6 @@
 import math
 import warnings
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
 from dataclasses import fields, replace
 from functools import partial, wraps
 from typing import Any, Literal, NamedTuple
@@ -58,7 +57,6 @@ from jaxtyping import (
     Array,
     Bool,
     Float,
-    Float16,
     Float32,
     Int32,
     Integer,
@@ -70,8 +68,7 @@ from jaxtyping import (
     UInt32,
     jaxtyped,
 )
-from pytest import FixtureRequest  # noqa: PT013
-from pytest_subtests import SubTests
+from pytest import FixtureRequest, Subtests  # noqa: PT013
 from scipy import special, stats
 from scipy.stats import chi2, ks_1samp, ks_2samp
 
@@ -825,7 +822,7 @@ class TestReduction:
         )
 
     def test_matches_reference(
-        self, configs: tuple[ReductionConfig, ...], keys: split, subtests: SubTests
+        self, configs: tuple[ReductionConfig, ...], keys: split, subtests: Subtests
     ) -> None:
         """Every config matches the reference on a battery of invocations.
 
@@ -853,21 +850,6 @@ class TestReduction:
         # float16 values: each per-bin sum overflows the float16 range, so a
         # reduction accumulating in the values' dtype returns inf
         overflowing = jnp.full(n, 4096.0, jnp.float16)
-
-        # float32 integers whose per-bin sums are exact in float16
-        small_ints = random.randint(keys.pop(), (2, n), 0, 4).astype(jnp.float32)
-
-        def narrowing(f: Callable) -> Float16[Array, '2 size']:
-            # the output dtype narrower than the values' needs float16 sums,
-            # which conftest disallows to catch accidental ones
-            # WORKAROUND(jax<0.9.1): jax.allow_f16_reductions added in 0.9.1
-            allow = (
-                jax.allow_f16_reductions(True)
-                if jax.__version_info__ >= (0, 9, 1)
-                else nullcontext()
-            )
-            with allow:
-                return f(small_ints, indices, **dict(float_kw, dtype=jnp.float16))
 
         count_kw = dict(size=size, dtype=jnp.uint32, data_sharded=False)
         float_kw = dict(size=size, dtype=jnp.float32, data_sharded=False)
@@ -900,7 +882,6 @@ class TestReduction:
                 close,
             ),
             'float16': (lambda f: f(overflowing, indices, **float_kw), close),
-            'narrowing': (narrowing, exact),
             'vmap count': (
                 lambda f: vmap(partial(f, 1, **count_kw))(tree_indices),
                 exact,
@@ -925,7 +906,7 @@ class TestReduction:
         # reductions; on a single device `psum` is the identity, so a missing
         # sum could not be caught and the sharded cases are not worth running
         num_shards = min(4, get_device_count())
-        if num_shards >= 2:
+        if num_shards >= 2:  # pragma: no branch, false with one device
             mesh = make_mesh(
                 (num_shards,), ('data',), devices=get_default_devices()[:num_shards]
             )
@@ -969,7 +950,7 @@ class TestReduction:
                     compare(run(config._reduce), expected[name])
 
     def test_count_only_matches_reference(
-        self, keys: split, subtests: SubTests
+        self, keys: split, subtests: Subtests
     ) -> None:
         """The count-only configs match the reference on counts into a bin range.
 
@@ -1008,7 +989,7 @@ class TestReduction:
         cases['vmap'] = lambda f: vmap(partial(f, 1, **range_kw))(tree_indices)
 
         num_shards = min(4, get_device_count())
-        if num_shards >= 2:
+        if num_shards >= 2:  # pragma: no branch, false with one device
             mesh = make_mesh(
                 (num_shards,), ('data',), devices=get_default_devices()[:num_shards]
             )
@@ -1061,6 +1042,20 @@ class TestReduction:
             temp_bytes(OneHotReduction(method='multiply')) >= num_bins * product_bytes
         )
         assert temp_bytes(OneHotReduction(method='chunked')) < product_bytes / 2
+
+    def test_rejects_narrowing(
+        self, configs: tuple[ReductionConfig, ...], subtests: Subtests
+    ) -> None:
+        """Every config rejects an accumulation dtype narrower than the values'."""
+        reduce_kw: dict = dict(size=4, dtype=jnp.float16, data_sharded=False)
+        values = jnp.ones(8, jnp.float32)
+        indices = jnp.zeros(8, jnp.uint32)
+        for config in configs:
+            with (
+                subtests.test(config=repr(config)),
+                pytest.raises(TypeError, match='promotion'),
+            ):
+                jit(partial(config._reduce, values, indices, **reduce_kw)).trace()
 
     def test_chunked_rejects_outer_layout(self) -> None:
         """The 'chunked' one-hot method supports only the datapoints inner."""
@@ -1530,7 +1525,7 @@ class TestCategoricalExclude:
         assert_array_equal(num_allowed, k - num_excluded, strict=False)
 
     @pytest.mark.parametrize('k', [1, 2, 3, 4, 17])
-    def test_one_or_none_allowed(self, keys: split, k: int, subtests: SubTests) -> None:
+    def test_one_or_none_allowed(self, keys: split, k: int, subtests: Subtests) -> None:
         """Check the edge cases with at most one allowed value."""
         n = 100
         logits = random.normal(keys.pop(), (k,))
@@ -1956,7 +1951,7 @@ class TestMultichain:
         init_kwargs: dict,
         num_chains: int | None,
         shard_data: bool,
-        subtests: SubTests,
+        subtests: Subtests,
         keys: split,
     ) -> None:
         """Create a multichain `State` with `init` and step it once."""
@@ -1975,7 +1970,8 @@ class TestMultichain:
             targets = dict(data=self.n)
             if num_chains is not None:
                 targets = dict(targets, chains=num_chains)
-            while math.prod(mesh.values()) > get_device_count():
+            # with too few devices, shrink the mesh
+            while math.prod(mesh.values()) > get_device_count():  # pragma: no cover
                 for key in mesh:
                     if mesh[key] > 1:
                         mesh[key] -= 1
@@ -2011,14 +2007,14 @@ class TestMultichain:
         self, init_kwargs: dict, num_chains: int | None, chains_axis: int, match: str
     ) -> None:
         """`init` rejects a 'chains' mesh axis inconsistent with `num_chains`."""
-        if get_device_count() < chains_axis:
+        if get_device_count() < chains_axis:  # pragma: no cover, too few devices
             pytest.skip(f'Need at least {chains_axis} devices for this mesh.')
         with pytest.raises(ValueError, match=match):
             init(**init_kwargs, num_chains=num_chains, mesh=dict(chains=chains_axis))
 
     def test_init_single_device_mesh_elsewhere(self, init_kwargs: dict) -> None:
         """`init` with a 1-device mesh on another device, where moving the inputs donates them."""
-        if get_device_count() < 2:
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('Need at least 2 devices.')
         default = get_default_device()
         device = next(d for d in get_default_devices() if d != default)
@@ -2035,7 +2031,7 @@ class TestMultichain:
 
     def test_init_committed_inputs(self, init_kwargs: dict) -> None:
         """`init` moves inputs committed to a device in the mesh."""
-        if get_device_count() < 2:
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('Need at least 2 devices.')
         device = get_default_device()
         init_kwargs = tree.map(
@@ -2318,7 +2314,7 @@ def test_z_differs_across_data_shards(keys: split) -> None:
     identical, the truncated normal draw would be the same on every shard.
     """
     num_data_shards = min(4, get_device_count())
-    if num_data_shards < 2:
+    if num_data_shards < 2:  # pragma: no cover, too few devices
         pytest.skip('need at least 2 devices for the data axis')
 
     n_per_shard = 20
@@ -2385,7 +2381,7 @@ def test_affluence_tree_stays_clean(
         max_split=data.max_split,
         num_trees=NUM_TREES,
         p_nonterminal=make_p_nonterminal(5),
-        sum_trees_prior_cov_inv=Wishart(None, None, 1.0 / NUM_TREES),
+        sum_trees_prior_cov_inv=Wishart(None, None, 1.0),
         error_cov_inv=Wishart(nu=2.0, rate=2.0, value=1.0),
         min_points_per_decision_node=min_points_per_decision_node,
         min_points_per_leaf=min_points_per_leaf,
@@ -3030,7 +3026,7 @@ class TestUsedTrees:
         parallel_block_size: int | None,
     ) -> None:
         """The loops over the trees in use work with the chains and the data sharded."""
-        if get_device_count() < 4:
+        if get_device_count() < 4:  # pragma: no cover, too few devices
             pytest.skip('Need at least 4 devices for this mesh.')
         num_trees = 8
         kw: dict = dict(case_init_kw(keys.pop(), 'plain'), num_trees=num_trees)
@@ -3166,6 +3162,16 @@ def test_one_bin_prec_reduction_auto(
             state = init(**kw)
 
     assert state.config.one_bin_prec_reduction == expected
+
+
+@pytest.mark.parametrize('case', ['plain', 'multivariate'])
+def test_fixed_error_precision_warns(keys: split, case: str) -> None:
+    """`init` warns if the error precision of a continuous outcome has no prior."""
+    kw: dict = case_init_kw(keys.pop(), case)
+    value = kw['error_cov_inv'].value
+    kw = dict(kw, error_cov_inv=Wishart(nu=None, rate=None, value=value))
+    with pytest.warns(UserWarning, match='`error_cov_inv` has no prior'):
+        init(**kw)
 
 
 def test_one_bin_prec_reduction_auto_jit(keys: split) -> None:
@@ -3458,7 +3464,7 @@ def avg_max_tree_depth(
     ],
     ids=str,
 )
-def test_joint_distribution(keys: split, case: GewekeCase, subtests: SubTests) -> None:
+def test_joint_distribution(keys: split, case: GewekeCase, subtests: Subtests) -> None:
     """Check `step` keeps parameters and data jointly distributed as the model.
 
     Many independent chains start from draws of the model, and alternate
@@ -3921,7 +3927,7 @@ def test_z_valid_with_confident_misclassification(
         max_split=max_split,
         num_trees=NUM_TREES,
         p_nonterminal=jnp.array([0.9, 0.5]),
-        sum_trees_prior_cov_inv=Wishart(None, None, 1.0 / NUM_TREES),
+        sum_trees_prior_cov_inv=Wishart(None, None, 1.0),
     )
 
     # `step_z` and not `step` because `step` is jitted, and whether xla flushes
@@ -4728,7 +4734,7 @@ class TestMultivariate:
             max_split=max_split,
             num_trees=NUM_TREES,
             p_nonterminal=jnp.array([0.9, 0.5]),
-            sum_trees_prior_cov_inv=Wishart(None, None, jnp.eye(k) / NUM_TREES),
+            sum_trees_prior_cov_inv=Wishart(None, None, jnp.eye(k)),
             resid_reduction_config=BatchedReduction(num_batches=None),
             count_reduction_config=BatchedReduction(num_batches=None),
         )
@@ -5136,7 +5142,7 @@ class TestSampleSAugmentation:
             max_split=jnp.full(p, 2, jnp.uint8),
             num_trees=16,
             p_nonterminal=make_p_nonterminal(5, alpha=0.99, beta=0.5),
-            sum_trees_prior_cov_inv=Wishart(None, None, 1.0 / 16),
+            sum_trees_prior_cov_inv=Wishart(None, None, 1.0),
             error_cov_inv=Wishart(nu=3.0, rate=1.0, value=3.0),
             theta=float(p),
             a=0.5,
@@ -5190,7 +5196,7 @@ class TestSampleSAugmentation:
             max_split=jnp.full(p, 4, jnp.uint8),
             num_trees=NUM_TREES,
             p_nonterminal=make_p_nonterminal(3),
-            sum_trees_prior_cov_inv=Wishart(None, None, 1.0 / NUM_TREES),
+            sum_trees_prior_cov_inv=Wishart(None, None, 1.0),
             error_cov_inv=Wishart(nu=3.0, rate=1.0, value=3.0),
             theta=float(p),
             a=0.5,

@@ -54,10 +54,15 @@ COOLDOWN_DAYS = $(or $(shell uv run --no-project --python='>=3.11' python -c 'im
 # define command to run python with oldest supported dependencies
 # OLD_DATE / OLD_DELAY_DAYS / BUMP_PYTHON_VERSION_DATE / NUM_SUPPORTED_PYTHON_RELEASES
 # drive the `update-python-deps` policy.
-OLD_DATE = 2025-11-03T00:00:00Z
+OLD_DATE = 2025-12-03T00:00:00Z
 OLD_DELAY_DAYS = 365
 BUMP_PYTHON_VERSION_DATE = 10-31
 NUM_SUPPORTED_PYTHON_RELEASES = 5
+# WORKAROUND(myst-nb<1.4.0): sphinx 9.0.0 predates OLD_DATE, but myst-parser
+# 5.0.0, the oldest one (pulled in by myst-nb) that supports sphinx 9, does not,
+# so hold the sphinx floor below 9. myst-nb 1.4.0 is newer than myst-parser
+# 5.0.0, so the hold is moot once it's the myst-nb floor.
+OLD_HOLDS = --hold='sphinx<9'
 OLD_PYTHON = $(shell grep 'requires-python' pyproject.toml | sed 's/.*>=\([0-9.]*\).*/\1/')
 # WORKAROUND(stochtree<=0.4.2): 0.4.2 is the oldest stochtree whose probit output
 # matches bartz, but it is newer than OLD_DATE, so the old toolchain cannot
@@ -74,6 +79,7 @@ help:
 	@echo "- tests-old: run unit tests on cpu with oldest supported python and dependencies"
 	@echo '- tests-gpu: like `tests` but on gpu'
 	@echo '- tests-gpu-old: like `tests-old` but on gpu'
+	@echo '- tests-modal: like `tests-gpu` but on a cloud gpu with Modal'
 	@echo "- docs: build html documentation"
 	@echo "- docs-latest: build html documentation for latest release"
 	@echo "- covreport: build html coverage report"
@@ -103,17 +109,17 @@ help:
 	@echo "- lint: run prek hooks on all files"
 	@echo
 	@echo "Release workflow:"
-	@echo "- describe release in docs/changelog.md (its topmost header sets the version, follow effver https://jacobtomlinson.dev/effver)"
-	@echo "- $$ make update-non-python-deps"
-	@echo "- $$ make release, will not release but runs all tests, iterate and debug"
-	@echo '- run `make tests-gpu` on a gpu'
-	@echo "- merge a PR with the changes and fixes"
-	@echo "- re-run benchmarks on cpu & gpu, fix performance regressions"
-	@echo '- open the README colab link, run `%pip install git+https://github.com/bartz-org/bartz@main` in a scratch cell, then run all, fix problems'
-	@echo '- save notebook locally and commit it, merge PR'
-	@echo "- on main: $$ make release"
-	@echo "- merge fix PR and try again until make release passes"
-	@echo "- if the online docs are not up-to-date, merge another PR to trigger a new merge CI"
+	@echo "1. describe release in docs/changelog.md (its topmost header sets the version, follow effver https://jacobtomlinson.dev/effver)"
+	@echo "2. $$ make update-non-python-deps"
+	@echo "3. $$ make release, will not release but runs all tests, iterate and debug"
+	@echo '4. run `make tests-gpu` on a gpu'
+	@echo "5. merge a PR with the changes and fixes"
+	@echo "6. re-run benchmarks on cpu & gpu, fix performance regressions"
+	@echo '7. open the README colab link, run `%pip install git+https://github.com/bartz-org/bartz@main` in a scratch cell, then run all, fix problems'
+	@echo '8. save notebook locally and commit it, merge PR'
+	@echo "9. on main: $$ make release"
+	@echo "10. merge fix PR and try again until make release passes"
+	@echo "11. if the online docs are not up-to-date, merge another PR to trigger a new merge CI"
 
 
 ################# SETUP #################
@@ -158,9 +164,9 @@ clean:
 # on single wall times: the speed of CI runners varies up to 2x between jobs,
 # mostly with the CPU model, which the job log prints. Rough cost per group (CI
 # wall seconds with 2 xdist workers at average runner speed,
-# tests/tests-single-cpu/tests-old; re-measure after big changes):
-#   iface-v15 550/460/860  iface-v2 610/580/880  iface-v3 510/420/760
-#   iface-v4  590/480/860  iface-v6 590/550/810  iface-v7 560/510/820
+# tests/tests-old; re-measure after big changes):
+#   iface-v15 550/860  iface-v2 610/880  iface-v3 510/760
+#   iface-v4  590/860  iface-v6 590/810  iface-v7 560/820
 GROUPED_FILES := tests/test_mcmcstep.py tests/test_jaxext.py tests/test_bcf.py tests/test_stochtree.py tests/test_debug.py tests/test_dgp.py
 GROUP_iface-v15 := tests/test_interface.py tests/test_debug.py -k "v1 or v5 or not test_interface.py"
 GROUP_iface-v2  := tests $(addprefix --ignore=,$(GROUPED_FILES)) -k "not test_interface.py or not (v1 or v3 or v4 or v5 or v6 or v7)"
@@ -220,6 +226,12 @@ tests-gpu:
 tests-gpu-old:
 	nvidia-smi
 	$(TESTS_GPU_VARS) $(UV_RUN_OLD) $(TESTS_GPU_COMMAND) $(ARGS)
+
+# Run tests-gpu on a cloud GPU with Modal, by default a T4, else GPU=<type>.
+# One-time setup: `uvx modal setup`. GROUP and ARGS are forwarded.
+.PHONY: tests-modal
+tests-modal:
+	uv run --frozen --isolated --only-group modal python config/modal_tests.py --group="$$GROUP" --args="$$ARGS" $(if $(GPU),--gpu=$(GPU))
 
 
 ################# DOCS #################
@@ -299,7 +311,7 @@ CONFIG_RUN = uv run --frozen --isolated --only-group config python -m
 .PHONY: update-python-deps
 update-python-deps:
 	$(CONFIG_RUN) config.update_python_version --bump-date=$(BUMP_PYTHON_VERSION_DATE) --num-supported=$(NUM_SUPPORTED_PYTHON_RELEASES) --today=$(TODAY)
-	$(CONFIG_RUN) config.update_oldest_deps --min-old-date=$(OLD_DATE) --delay-days=$(OLD_DELAY_DAYS) --today=$(TODAY)
+	$(CONFIG_RUN) config.update_oldest_deps --min-old-date=$(OLD_DATE) --delay-days=$(OLD_DELAY_DAYS) --today=$(TODAY) $(OLD_HOLDS)
 	$(CONFIG_RUN) config.update_cooldown --today=$(TODAY) --cooldown-days=$(COOLDOWN_DAYS)
 	uv lock --upgrade
 
@@ -338,7 +350,7 @@ build:
 # artifacts pass `check-dist` and `smoke-test`, to avoid editing a published
 # tag if something fails in between.
 .PHONY: release
-release: check-changelog check-npz-frozen clean update-python-deps setup check-committed tests tests-single-cpu tests-old docs version-tag build upload gh-release
+release: check-changelog check-npz-frozen clean update-python-deps setup check-committed tests tests-old docs version-tag build upload gh-release
 	@echo "Done!"
 
 .PHONY: version-tag
