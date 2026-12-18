@@ -317,6 +317,14 @@ class Forest(Module):
     shall be lone roots with zero leaves, as `step` keeps them, such that the
     function computed by the forest is the sum of all the trees anyway."""
 
+    used_trees_log_prior: Float32[Array, ' num_trees+1'] | None
+    """The logarithm of the prior probability of each number of trees in use,
+    from 0 to ``num_trees``, not normalized. The entry for 0 is -inf, at least
+    one tree stays in use. If `None`, `used_trees` is left constant, else
+    `step` samples it by replacing the lone roots in use with any number of
+    new ones. It is the prior before any restriction of the trees by
+    `min_points_per_decision_node` and `min_points_per_leaf`."""
+
     grow_prop_count: Int32[Array, '*chains'] = field(chains=CHAIN_AXIS)
     """The number of grow proposals made during the last MCMC step."""
 
@@ -366,8 +374,9 @@ class Forest(Module):
     the node to prune). Meaningful only where `to_prune` is set."""
 
     tree_life: Int32[Array, '*chains num_trees'] = field(chains=CHAIN_AXIS)
-    """The number of MCMC steps since each tree was last pruned to a lone root,
-    or since the start."""
+    """The number of MCMC steps since each tree was last pruned to a lone root
+    or replaced with a new one (see `used_trees_log_prior`), or since the
+    start."""
 
     count_tree: UInt32[Array, '*chains num_trees max_num_leaves'] | None = field(
         chains=CHAIN_AXIS
@@ -433,6 +442,10 @@ class StepConfig(Module):
     sparse_on_at: Int32[Array, ''] | None
     """After how many steps to turn on variable selection. If `None`, variable
     selection is disabled."""
+
+    used_trees_on_at: Int32[Array, ''] | None
+    """After how many steps to start sampling `Forest.used_trees`. `None` if
+    it has no prior."""
 
     resid_reduction_config: ReductionConfig
     """How to sum the residuals in each leaf."""
@@ -1331,6 +1344,7 @@ def init(
                 blocked_vars=get_blocked_vars(filter_splitless_vars, max_split),
                 max_split=max_split,
                 used_trees=_lazy_from_array(used_trees),
+                used_trees_log_prior=None,
                 grow_prop_count=lazy(jnp.zeros, (), int),
                 grow_acc_count=lazy(jnp.zeros, (), int),
                 prune_prop_count=lazy(jnp.zeros, (), int),
@@ -1382,6 +1396,7 @@ def init(
             config=StepConfig(
                 steps_done=jnp.int32(0),
                 sparse_on_at=asarray_or_none(sparse_on_at),
+                used_trees_on_at=None,
                 sequential_unroll=sequential_unroll,
                 sequential_block_size=parse_sequential_block_size(
                     sequential_block_size

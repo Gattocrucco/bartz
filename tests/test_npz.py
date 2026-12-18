@@ -65,7 +65,14 @@ from bartz.npz._npz import (
     load_npz,
     save_npz,
 )
-from bartz.npz._npz_upgrades import compress_leaf_indices, upgrade_bartz_0_14, z_test
+from bartz.npz._npz_upgrades import (
+    UPGRADES,
+    Arrays,
+    Skeleton,
+    compress_leaf_indices,
+    upgrade_bartz_0_14,
+    z_test,
+)
 from bartz.npz._npz_upgrades import compress_leaf_tree as upgrade_compress_leaf_tree
 from bartz.prepcovars import RangeEvenBinner
 from tests.util import assert_array_equal, assert_close_matrices
@@ -185,6 +192,13 @@ def outputs_path(archive: Path) -> Path:
     return archive.with_suffix('.outputs.npz')
 
 
+def upgrade_from_bartz_0_14(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
+    """Convert from the format of bartz 0.14 to the current one."""
+    for step in UPGRADES[UPGRADES.index(upgrade_bartz_0_14) :]:
+        root, old = step(root, old)
+    return root, old
+
+
 def read_archive(path: Path) -> tuple[dict, dict[str, np.ndarray]]:
     """Read the metadata, without the bartz version, and the arrays of an archive."""
     with np.load(path, allow_pickle=False) as data:
@@ -292,6 +306,22 @@ def test_upgrade_used_trees(archive: str, forests: tuple[str, ...]) -> None:
 
 @pytest.mark.parametrize(
     ('archive', 'forests'),
+    [('bart_v2.npz', ('forest',)), ('bcf_v2.npz', ('forest', 'forest_tau'))],
+)
+def test_upgrade_used_trees_prior(archive: str, forests: tuple[str, ...]) -> None:
+    """Check the archives older than `Forest.used_trees_log_prior` load without a prior."""
+    match = ARCHIVE_NAME.fullmatch(archive)
+    assert match is not None
+    model = MODELS[match['model']].cls.load_npz(ARCHIVE_DIR / archive)
+    state = model._mcmc_state
+    assert state is not None
+    for name in forests:
+        assert getattr(state, name).used_trees_log_prior is None, name
+    assert state.config.used_trees_on_at is None
+
+
+@pytest.mark.parametrize(
+    ('archive', 'forests'),
     [
         ('bart_v1.npz', {'forest': ''}),
         ('bcf_v1.npz', {'forest': '/mu', 'forest_tau': '/tau'}),
@@ -355,7 +385,7 @@ def test_upgrade_sum_trees_prior_anywhere() -> None:
             traces=[fields['_main_trace']],
         ),
     )
-    obj: Any = decode(*upgrade_bartz_0_14(nested, old), set())
+    obj: Any = decode(*upgrade_from_bartz_0_14(nested, old), set())
 
     (state,) = obj['states']
     (main,) = obj['traces']
@@ -584,7 +614,7 @@ def test_upgrade_range_even_constant(dtype: type, c: float) -> None:
     c = dtype(c)
     x = jnp.array([[c, c, c], [0, 1, 2]], dtype)
     root, old = range_even_archive(x, max_bins)
-    binner: Any = decode(*upgrade_bartz_0_14(root, old), set())
+    binner: Any = decode(*upgrade_from_bartz_0_14(root, old), set())
 
     if np.issubdtype(dtype, np.integer):
         points = (-(10**9), c - 1, c, c + 1, 10**9)

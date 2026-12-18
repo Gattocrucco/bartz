@@ -213,6 +213,7 @@ def _minimal_step_config() -> StepConfig:
     return StepConfig(
         steps_done=jnp.int32(0),
         sparse_on_at=None,
+        used_trees_on_at=None,
         resid_reduction_config=BatchedReduction(num_batches=None),
         count_reduction_config=BatchedReduction(num_batches=None),
         prec_reduction_config=BatchedReduction(num_batches=None),
