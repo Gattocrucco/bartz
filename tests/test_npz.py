@@ -559,7 +559,7 @@ def test_upgrade_compress_leaf_tree(keys: split, kshape: tuple[int, ...]) -> Non
         shape,
         max_split=jnp.full(3, 10, jnp.uint8),
         p_nonterminal=jnp.full(maxdepth, 0.8),
-    ).split_tree
+    ).trees.split_tree
     leaf_tree = random.normal(
         keys.pop(), (*shape, *kshape, 2 ** (maxdepth + 1)), jnp.float16
     )
