@@ -30,11 +30,12 @@ from functools import partial
 from typing import Any, Literal
 from warnings import catch_warnings, simplefilter
 
-import numpy as np
 import pytest
-from jax import device_count, random, tree, vmap
+from equinox import tree_at
+from jax import device_count, jit, random, tree, vmap
 from jax import numpy as jnp
-from jaxtyping import Array, Key
+from jax.tree_util import KeyPath, keystr
+from jaxtyping import Array, Key, Shaped
 
 from bartz import Bart, SparseConfig
 from bartz._jaxext import get_default_device, jaxtyping_disabled, split
@@ -53,11 +54,12 @@ NUM_STEPS = 4
 
 UseCustomKernels = Literal['auto', 'always', 'no']
 
-KERNELS_AVAILABLE = _wrappers.executor is not None and _wrappers.PTX_DIR.is_dir()
+# WORKAROUND(jax<0.12.1): jax can't launch the kernels
+KERNELS_AVAILABLE = _wrappers.executor is not None
 
 # how to use the kernels, if available. It is not 'auto' because that would not
 # even trace them on cpu.
-KERNELS: UseCustomKernels = 'always' if KERNELS_AVAILABLE else 'auto'
+USE_CUSTOM_KERNELS: UseCustomKernels = 'always' if KERNELS_AVAILABLE else 'auto'
 
 UNSUPPORTED_CASES = {
     'float16_resid',
@@ -159,6 +161,13 @@ def make_state(
     return bart._mcmc_state
 
 
+def set_use_custom_kernels(state: State, use_custom_kernels: UseCustomKernels) -> State:
+    """Change `StepConfig.use_custom_kernels`."""
+    return replace(
+        state, config=replace(state.config, use_custom_kernels=use_custom_kernels)
+    )
+
+
 def run_steps(
     key: Key[Array, ''],
     state: State,
@@ -167,9 +176,7 @@ def run_steps(
 ) -> State:
     """Do `NUM_STEPS` MCMC steps with or without the kernels."""
     state = tree.map(jnp.copy, state)
-    state = replace(
-        state, config=replace(state.config, use_custom_kernels=use_custom_kernels)
-    )
+    state = set_use_custom_kernels(state, use_custom_kernels)
     for subkey in random.split(key, NUM_STEPS):
         state = step(subkey, state)
     return state
@@ -177,23 +184,25 @@ def run_steps(
 
 def assert_same_state(actual: State, desired: State) -> None:
     """Check two states are equal up to the float error of the reductions."""
-    actual_dict = {k: v for k, v in vars(actual).items() if k != 'config'}
-    desired_dict = {k: v for k, v in vars(desired).items() if k != 'config'}
-    leaves = tree.leaves_with_path(actual_dict)
-    for (path, a), d in zip(leaves, tree.leaves(desired_dict), strict=True):
-        if jnp.issubdtype(a.dtype, jnp.floating):
-            a32, d32 = np.asarray(a, np.float32), np.asarray(d, np.float32)
+
+    def check(
+        path: KeyPath, actual: Shaped[Array, '*shape'], desired: Shaped[Array, '*shape']
+    ) -> None:
+        if jnp.issubdtype(actual.dtype, jnp.floating):
             assert_allclose(
-                a32,
-                d32,
+                actual,
+                desired,
                 rtol=1e-2,
                 atol=0.1,
                 allow_non_scalar=True,
-                err_msg=str(path),
-                equal_nan=True,
+                err_msg=keystr(path),
             )
         else:
-            assert_array_equal(a, d, err_msg=str(path))
+            assert_array_equal(actual, desired, err_msg=keystr(path))
+
+    # `use_custom_kernels` is different, so the states can't be mapped as they are
+    desired = tree_at(lambda state: state.config, desired, actual.config)
+    tree.map_with_path(check, actual, desired)
 
 
 @pytest.mark.parametrize('case', list(CASES))
@@ -202,7 +211,9 @@ def test_step_matches_jax(case: str, keys: split) -> None:
     state = make_state(keys.pop(), **CASES[case])
     key = keys.pop()
     desired = run_steps(key, state, 'no')
-    actual = run_steps(key, state, 'auto' if case in UNSUPPORTED_CASES else KERNELS)
+    actual = run_steps(
+        key, state, 'auto' if case in UNSUPPORTED_CASES else USE_CUSTOM_KERNELS
+    )
     assert_same_state(actual, desired)
 
     # check the kernels are used where expected
@@ -221,7 +232,7 @@ def test_vmap_over_data(keys: split) -> None:
     desired = [run_steps(key, state, 'no') for state in states]
     desired = tree.map(lambda *x: jnp.stack(x), *desired)
     stacked = tree.map(lambda *x: jnp.stack(x), *states)
-    actual = vmap(lambda state: run_steps(key, state, KERNELS))(stacked)
+    actual = jit(vmap(lambda state: run_steps(key, state, USE_CUSTOM_KERNELS)))(stacked)
     assert_same_state(actual, desired)
 
 
@@ -231,7 +242,7 @@ def test_vmap_over_keys(keys: split) -> None:
     step_keys = keys.pop(2)
     desired = [run_steps(key, state, 'no') for key in step_keys]
     desired = tree.map(lambda *x: jnp.stack(x), *desired)
-    actual = vmap(lambda key: run_steps(key, state, KERNELS))(step_keys)
+    actual = jit(vmap(lambda key: run_steps(key, state, USE_CUSTOM_KERNELS)))(step_keys)
     assert_same_state(actual, desired)
 
 
@@ -270,7 +281,7 @@ def test_bcf_matches_jax(keys: split) -> None:
     )
     key = keys.pop()
     desired = run_steps(key, state, 'no', step_bcf)
-    actual = run_steps(key, state, KERNELS, step_bcf)
+    actual = run_steps(key, state, USE_CUSTOM_KERNELS, step_bcf)
     assert_same_state(actual, desired)
 
 
@@ -280,35 +291,28 @@ def small_state(keys: split) -> State:
     return make_state(keys.pop())
 
 
-def configure_kernels(state: State, use_custom_kernels: UseCustomKernels) -> State:
-    """Change `StepConfig.use_custom_kernels`."""
-    return replace(
-        state, config=replace(state.config, use_custom_kernels=use_custom_kernels)
-    )
-
-
-@pytest.mark.skipif(not KERNELS_AVAILABLE, reason='kernels not available')
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason='needs jax 0.12.1')
 @pytest.mark.parametrize('has_gpu', [True, False])
-def test_use_custom_kernels(
+def test_use_kernels(
     has_gpu: bool, small_state: State, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Check `use_custom_kernels` determines whether the kernels are used."""
     backends = {'cuda': None} if has_gpu else {}
     monkeypatch.setattr(_wrappers, 'backends', lambda: backends)
-    assert not _wrappers.use_kernels(configure_kernels(small_state, 'no'))
-    assert _wrappers.use_kernels(configure_kernels(small_state, 'auto')) == has_gpu
-    assert _wrappers.use_kernels(configure_kernels(small_state, 'always'))
+    assert not _wrappers.use_kernels(set_use_custom_kernels(small_state, 'no'))
+    assert _wrappers.use_kernels(set_use_custom_kernels(small_state, 'auto')) == has_gpu
+    assert _wrappers.use_kernels(set_use_custom_kernels(small_state, 'always'))
 
     resid = small_state.resid.astype(jnp.float16)
     unsupported = replace(small_state, resid=resid)
-    assert not _wrappers.use_kernels(configure_kernels(unsupported, 'auto'))
-    with pytest.raises(ValueError, match='do not support `resid` in float16'):
-        _wrappers.use_kernels(configure_kernels(unsupported, 'always'))
+    assert not _wrappers.use_kernels(set_use_custom_kernels(unsupported, 'auto'))
+    with pytest.raises(ValueError, match=r'do not support `resid` in float16'):
+        _wrappers.use_kernels(set_use_custom_kernels(unsupported, 'always'))
 
 
 def test_invalid_use_custom_kernels() -> None:
     """Check `init` refuses unknown values of `use_custom_kernels`."""
-    match = "use_custom_kernels='gpu' is not"
+    match = r"use_custom_kernels='gpu' is not"
     with pytest.raises(ValueError, match=match), jaxtyping_disabled():
         parse_use_custom_kernels('gpu')  # ty: ignore[invalid-argument-type]
 
@@ -317,13 +321,13 @@ def test_not_compiled(small_state: State, monkeypatch: pytest.MonkeyPatch) -> No
     """Check what happens if the kernels were not compiled."""
     monkeypatch.setattr(_wrappers, 'executor', object())  # missing with old jax
     monkeypatch.setattr(_wrappers, 'PTX_DIR', _wrappers.PTX_DIR / 'missing')
-    with pytest.raises(ValueError, match='run `make ptx`'):
-        _wrappers.use_kernels(configure_kernels(small_state, 'always'))
+    with pytest.raises(ValueError, match=r'run `make ptx`'):
+        _wrappers.use_kernels(set_use_custom_kernels(small_state, 'always'))
 
     # warn only if there's a gpu to use them on
-    state = configure_kernels(small_state, 'auto')
+    state = set_use_custom_kernels(small_state, 'auto')
     monkeypatch.setattr(_wrappers, 'backends', lambda: {'cuda': None})
-    with pytest.warns(UserWarning, match='run `make ptx`'):
+    with pytest.warns(UserWarning, match=r'run `make ptx`'):
         assert not _wrappers.use_kernels(state)
     monkeypatch.setattr(_wrappers, 'backends', dict)
     with catch_warnings():
@@ -331,7 +335,6 @@ def test_not_compiled(small_state: State, monkeypatch: pytest.MonkeyPatch) -> No
         assert not _wrappers.use_kernels(state)
 
 
-@pytest.mark.skipif(not _wrappers.PTX_DIR.is_dir(), reason='kernels not compiled')
 def test_ptx_up_to_date() -> None:
     """Check that installing bartz compiled the current version of the kernels."""
     assert up_to_date()
