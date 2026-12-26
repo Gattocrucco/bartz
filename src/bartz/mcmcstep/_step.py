@@ -414,16 +414,7 @@ def accept_moves_parallel_stage(
     # apply the prunes pending from the previous step to the leaf indices,
     # then, where the new move is grow, modify the state like the move was
     # accepted; update the related caches at the leaves involved in the moves
-    kernels = cuda_kernels(state)
-    if kernels is None:
-        updated = update_leaf_indices_and_related_caches(state, moves)
-    else:
-        updated = lax.platform_dependent(
-            state,
-            moves,
-            cpu=update_leaf_indices_and_related_caches,
-            cuda=kernels.update_leaf_indices_and_related_caches,
-        )
+    updated = update_leaf_indices_and_related_caches(state, moves)
     state = replace(
         state,
         forest=replace(
@@ -578,6 +569,22 @@ def update_leaf_indices_and_related_caches(
     -------
     The updated leaf indices and caches, for the deeper version of each tree (post-GROW, pre-PRUNE).
     """
+    kernels = cuda_kernels(state)
+    if kernels is None:
+        return _update_leaf_indices_and_related_caches(state, moves)
+    else:
+        return lax.platform_dependent(
+            state,
+            moves,
+            cpu=_update_leaf_indices_and_related_caches,
+            cuda=kernels.update_leaf_indices_and_related_caches,
+        )
+
+
+def _update_leaf_indices_and_related_caches(
+    state: State, moves: Moves
+) -> LeafIndicesAndRelatedCaches:
+    """Implement `update_leaf_indices_and_related_caches` in jax."""
     forest = state.forest  # alias for brevity
 
     # whether to count datapoints per leaf

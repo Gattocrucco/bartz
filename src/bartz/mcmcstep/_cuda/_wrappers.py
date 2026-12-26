@@ -28,7 +28,7 @@ To be used from outside, through `bartz.mcmcstep._cuda`:
 
 - `use_kernels` decides whether to use the kernels
 - `update_leaf_indices_and_related_caches` and `loop_over_trees` launch each a
-  kernel, in place of the functions with the same names in `bartz.mcmcstep._step`
+  kernel, in place of the jax implementations in `bartz.mcmcstep._step`
 
 The kernels are launched as PTX, compiled from the ``.cu`` files when building the
 package, see ``config/compile_cuda.py``.
