@@ -2474,11 +2474,11 @@ def whiten_likelihood(
 
 
 def sum_over_data(
-    x: Shaped[Array, '*shape n'], data_sharded: bool
+    x: Shaped[Array, '*shape n'], config: StepConfig
 ) -> Float32[Array, '*shape']:
     """Sum over the datapoints, across the shards if any."""
     total = jnp.sum(x, axis=-1, dtype=jnp.float32)
-    if data_sharded:
+    if config.data_sharded:
         total = lax.psum(total, 'data')
     return total
 
@@ -2504,14 +2504,13 @@ def stump_total_likelihood(
     prec_total : Int32[Array, ''] | Float32[Array, ''] | Float32[Array, 'k k']
         The likelihood precision scale of all the datapoints together, like in a lone root of `Forest.prec_tree` (or `Forest.count_tree` without error scales).
     """
-    data_sharded = state.config.data_sharded
     if state.prec_scale is None:
         prec_total = state.n_non_missing
         scaled_resid = state.resid
     else:
-        prec_total = sum_over_data(state.prec_scale, data_sharded)
+        prec_total = sum_over_data(state.prec_scale, state.config)
         scaled_resid = state.resid * state.prec_scale
-    resid_total = state.resid_unit * sum_over_data(scaled_resid, data_sharded)
+    resid_total = state.resid_unit * sum_over_data(scaled_resid, state.config)
 
     # like the per-leaf sums in the loop over trees, these are in stored
     # `prec_scale` units, folded into the error precision
