@@ -484,9 +484,7 @@ class StepConfig(Module):
     up to 8 tree levels, `State.X` in uint8, `State.resid` in float32,
     `Forest.leaf_tree` in float16, `State.prec_scale` in float16 or float32,
     and no `leaf_quantization`. If the datapoints are sharded across devices,
-    only some of the kernels are used. Do not use the kernels on a GPU shared
-    between processes with NVIDIA's Multi-Process Service (MPS), because they
-    could hang."""
+    only some of the kernels are used."""
 
     random_tree_scan: bool = field(static=True)
     """Whether the sequential accept/reject loop over trees in `step` visits
@@ -1149,9 +1147,7 @@ def init(
         `StepConfig.parallel_block_size`.
     use_custom_kernels
         Use custom CUDA kernels for speed. They are enabled automatically when
-        available by default (``'auto'``), turn them off (``'no'``) if using
-        NVIDIA's Multi-Process Service (MPS). See
-        `StepConfig.use_custom_kernels`.
+        available by default (``'auto'``). See `StepConfig.use_custom_kernels`.
     random_tree_scan
         If `True`, run the Gibbs scan over trees in random order (different on
         each MCMC iteration) instead of in fixed order.

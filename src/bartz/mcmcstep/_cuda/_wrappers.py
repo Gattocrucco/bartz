@@ -348,10 +348,10 @@ def update_leaf_indices_and_related_caches(
 def row_blocks(n: int, rows: int) -> tuple[int, int, int]:
     """Divide the datapoints of each row between blocks of threads.
 
-    All the blocks of a row must be running at the same time, because they wait
-    for each other. The limits on the registers and memory of the kernel imply
-    that at least two blocks of `BLOCK_SIZE` threads fit in a multiprocessor, or
-    one of twice as many.
+    The limits on the registers and memory of the kernel imply that at least two
+    blocks of `BLOCK_SIZE` threads fit in a multiprocessor, or one of twice as
+    many. More blocks than fit would be useless, as the ones that are running do
+    all the work.
 
     Parameters
     ----------
@@ -405,7 +405,7 @@ def loop_shared_memory(num_leaves: int, k: int) -> tuple[int, int]:
     """
     for column_shift in reversed(range(6)):
         # the histogram, two arrays like its columns, and a few terms
-        num_floats = num_leaves * k * (2**column_shift + 2) + k * k + 6 * k + 1
+        num_floats = num_leaves * k * (2**column_shift + 2) + k * k + 6 * k + 2
         if 4 * num_floats <= MAX_SHARED_BYTES:
             break
     return column_shift, 4 * num_floats
@@ -444,17 +444,18 @@ def launch_loop_over_trees(  # noqa: PLR0917, because of `custom_vmap`
     sizes += (column_shift, half_weights)
     scratch_shapes = (
         jax.ShapeDtypeStruct((rows, num_trees, num_leaves, k), jnp.float32),
+        jax.ShapeDtypeStruct((rows, num_trees + 1), jnp.int32),
         jax.ShapeDtypeStruct((rows, num_trees), jnp.int32),
     )
 
     @executor.jit(scratch_shapes=scratch_shapes)
     def launch(*refs: jax.Ref) -> None:
-        resid, *inputs, sizes, leaf_tree, moves, sums, arrived = refs
-        for ref in (leaf_tree, moves, sums, arrived):
+        resid, *inputs, sizes, leaf_tree, moves, sums, claimed, done = refs
+        for ref in (leaf_tree, moves, sums, claimed, done):
             executor.memzero(ref)
         executor.ptx_kernel(
-            *(resid, *inputs, leaf_tree, moves, sums, arrived, sizes),
-            written=(True, *[False] * len(inputs), *[True] * 4, False),
+            *(resid, *inputs, leaf_tree, moves, sums, claimed, done, sizes),
+            written=(True, *[False] * len(inputs), *[True] * 5, False),
             kernel_name='loop_over_trees',
             ptx=load_ptx('loop_over_trees', k, weights_kind),
             grid_dim=(rows * blocks, 1, 1),

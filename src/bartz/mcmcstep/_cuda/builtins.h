@@ -76,6 +76,10 @@ __device__ __forceinline__ T atomicAdd(T* p, T v) {
   return __scoped_atomic_fetch_add(p, v, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
 }
 
+__device__ __forceinline__ bool __all_sync(unsigned mask, bool x) {
+  return __nvvm_vote_all_sync(mask, x);
+}
+
 __device__ __forceinline__ int __shfl_xor_sync(unsigned mask, int v, int offset) {
   return __nvvm_shfl_sync_bfly_i32(mask, v, offset, 31);
 }

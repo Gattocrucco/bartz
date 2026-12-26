@@ -259,6 +259,23 @@ def test_empty_data(keys: split) -> None:
     )
 
 
+def test_more_blocks_than_fit(keys: split, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the kernels do not hang if their blocks can't run all at once.
+
+    This could happen if other processes are using the gpu at the same time, with
+    NVIDIA's Multi-Process Service (MPS).
+    """
+    # a number of datapoints not used in the other tests, to trace the step anew
+    n = LARGE_N + 1
+    state = make_state(keys.pop(), n=n)
+    # the largest gpus fit less than 2000 blocks
+    monkeypatch.setattr(_wrappers, 'row_blocks', lambda *_: (4096, 16, 256))
+    key = keys.pop()
+    desired = run_steps(key, state, 'no')
+    actual = run_steps(key, state, USE_CUSTOM_KERNELS)
+    assert_same_state(actual, desired)
+
+
 def half_leaves(forest: Forest) -> Forest:
     """Convert the leaves to float16."""
     return replace(forest, leaf_tree=forest.leaf_tree.astype(jnp.float16))

@@ -26,18 +26,20 @@
 // The loop over trees of the MCMC step, for all the trees in one launch. See
 // `launch_loop_over_trees` in `_wrappers.py` for the launch.
 //
-// The datapoints are split between blocks of threads. For each tree, a block
+// The datapoints are split in chunks, as many as the blocks of threads. For each
+// tree, a block
 //
-//   1. passes over its datapoints, which updates the residuals with the change
-//      in the leaves of the previous tree and at once sums them in the leaves of
-//      this one, in a histogram in shared memory;
-//   2. adds its histogram to the one in global memory, and waits for the other
-//      blocks to do the same, spinning on a counter;
+//   1. claims a chunk and passes over its datapoints, which updates the residuals
+//      with the change in the leaves of the previous tree and at once sums them in
+//      the leaves of this one, in a histogram in shared memory;
+//   2. adds its histogram to the one in global memory, and waits for all the
+//      chunks to be done, but if there are any left to claim, goes back to 1;
 //   3. accepts or rejects the move and samples the leaves, repeating the same
 //      calculation as the other blocks.
 //
-// All the blocks have to be on the GPU at the same time, else they would wait
-// forever for the ones queued.
+// The blocks may not be all on the GPU at the same time, for example if other
+// processes are using it. This is not a problem because a block waits only for
+// chunks claimed by blocks that are running, which do the work of the ones queued.
 //
 // Compile with K = number of components of the response, and WEIGHTS = 0 without
 // weights on the datapoints, 1 with a scalar weight per datapoint, 2 with a
@@ -56,7 +58,7 @@ typedef unsigned long long uint64;
 // for as many consecutive rows of the others.
 struct Sizes {
   int n, rows, trees, leaves, w_rows;
-  int blocks_per_row, items_per_block;
+  int chunks, items_per_chunk;  // of each row
   int col_shift;  // log2 of the columns of the histogram
   int half_weights;  // whether they are stored in half precision
 };
@@ -219,7 +221,7 @@ struct LeafSum {
   }
 };
 
-// The data visited by a pass, and the datapoints assigned to a thread.
+// The data visited by a pass, and how a chunk is divided between threads.
 struct Pass {
   float* resid;          // [K, n]
   Weights w;             // [n] or [K, K, n]
@@ -227,9 +229,9 @@ struct Pass {
   const float* eci;      // [K, K], precision of the error
   const float* units;    // [K], units of the residuals
   int64 n;
-  int64 head;            // the thread visits 0, ..., head - 1, then
-  int64 begin, end;      // begin + stride * i + (0, ..., 7)
-  int64 stride;
+  int64 shift;           // start of the first chunk
+  int64 items;           // datapoints per chunk
+  int thread, threads;
 
   // Residual j, updated with the leaves of `previous`, summed in the ones of
   // `current`.
@@ -300,16 +302,40 @@ struct Pass {
   }
 
   template <bool Update, bool Reduce>
-  __device__ __forceinline__ void run(const uint8* previous, const uint8* current,
-                                      LeafSum sum) const {
+  __device__ __forceinline__ void run(int chunk, const uint8* previous,
+                                      const uint8* current, LeafSum sum) const {
+    // the first thread takes care of the datapoints before the first chunk
+    const int64 head = chunk == 0 && thread == 0 ? shift : 0;
     for (int64 j = 0; j < head; ++j) visit<Update, Reduce>(j, previous, current, sum);
-    int64 j = begin;
+    const int64 begin = min(chunk * items + shift, n), end = min(begin + items, n);
+    const int64 stride = 8 * threads;
+    int64 j = begin + 8 * thread;
     for (; j + 8 <= end; j += stride)
       visit8<Update, Reduce>(j, previous, current, sum);
     for (; j < end; ++j) visit<Update, Reduce>(j, previous, current, sum);
     if (Reduce) sum.flush();
   }
 };
+
+// Mark a condition as the same for all the threads, to be used on the branches around
+// the main parts of the kernel. Without it, the driver assumes that the threads may
+// take different branches, and generates slower code for what's inside.
+__device__ __forceinline__ bool uniform(bool condition) {
+  return __all_sync(0xffffffffu, condition);
+}
+
+// Wait for all the chunks to be done, and return `chunks`. If there are any left to
+// claim, claim one and return it instead.
+__device__ __forceinline__ int wait_or_claim(int* claimed, const int* done, int chunks) {
+  const volatile int *num_claimed = claimed, *num_done = done;
+  while (*num_done < chunks) {
+    if (*num_claimed < chunks) {
+      const int chunk = atomicAdd(claimed, 1);
+      if (chunk < chunks) return chunk;
+    }
+  }
+  return chunks;
+}
 
 extern "C" __global__ void loop_over_trees(
     // [K, n], updated in place
@@ -342,8 +368,11 @@ extern "C" __global__ void loop_over_trees(
     float* move_out,
     // [trees, leaves, K], initially 0
     float* global_sums,
-    // [trees], initially 0, how many blocks have added to `global_sums`
-    int* arrived,
+    // [trees + 1], initially 0, how many chunks were claimed, possibly more than
+    // there are; the last one is for the update after the last tree
+    int* claimed_rows,
+    // [trees], initially 0, how many chunks were added to `global_sums`
+    int* done_rows,
     const Sizes* sizes) {
   extern __shared__ __align__(8) unsigned char shared_memory[];
 
@@ -352,10 +381,13 @@ extern "C" __global__ void loop_over_trees(
   const int threads = blockDim.x, thread = threadIdx.x;
   const int warps = threads / 32, warp = thread / 32, lane = thread % 32;
   const int columns = 1 << s.col_shift;
-  const int row = blockIdx.x / s.blocks_per_row;
-  const int chunk = blockIdx.x % s.blocks_per_row;
-  const bool alone = s.blocks_per_row == 1;
+  const int row = blockIdx.x / s.chunks;
+  const bool alone = uniform(s.chunks == 1);
+  const bool write_output = blockIdx.x % s.chunks == 0;  // only one block does
   const int64 n = s.n, first_tree = int64(row) * s.trees;
+  const int used = max(0, min(used_trees[row], s.trees));
+  int* claimed = claimed_rows + row * int64(s.trees + 1);
+  int* done = done_rows + first_tree;
 
   float* histogram = reinterpret_cast<float*>(shared_memory);  // [LK, columns]
   float* delta = histogram + (LK << s.col_shift);              // [L, K]
@@ -363,17 +395,15 @@ extern "C" __global__ void loop_over_trees(
   float* units = sums + LK;                                    // [NUM_UNITS]
   float* nodes = units + NUM_UNITS;  // [4, K]: left, right, parent, parent value
   float* prune = nodes + 4 * K;      // []
+  int* next_chunk = reinterpret_cast<int*>(prune + 1);  // [], `chunks` if none
   const float *resid_unit = units, *leaf_unit = units + K;
 
   for (int b = thread; b < LK << s.col_shift; b += threads) histogram[b] = 0.0f;
   for (int b = thread; b < NUM_UNITS; b += threads)
     units[b] = units_rows[int64(row) * NUM_UNITS + b];
+  if (thread == 0) *next_chunk = alone ? 0 : atomicAdd(&claimed[0], 1);
 
-  // the chunks are shifted to have the first component of the residuals aligned,
-  // with the first thread taking care of the start
   float* resid = resid_rows + row * K * n;
-  const int64 shift = min((-reinterpret_cast<int64>(resid) & 15) / 4, n);
-  const int64 chunk_begin = min(int64(chunk) * s.items_per_block + shift, n);
   const int w_row = row / (s.rows / s.w_rows);
   const Pass pass = {
       resid,
@@ -382,54 +412,61 @@ extern "C" __global__ void loop_over_trees(
       units + 2 * K,
       resid_unit,
       n,
-      chunk == 0 && thread == 0 ? shift : 0,
-      chunk_begin + 8 * thread,
-      min(chunk_begin + s.items_per_block, n),
-      8 * threads,
+      // to have the first component of the residuals aligned
+      min((-reinterpret_cast<int64>(resid) & 15) / 4, n),
+      s.items_per_chunk,
+      thread,
+      threads,
   };
   const LeafSum no_sum(histogram + (lane & (columns - 1)), s.col_shift);
   const uint8* previous = nullptr;
   __syncthreads();
 
-  const int used = max(0, min(used_trees[row], s.trees));
-  for (int t = 0; t < used; ++t) {
+  for (int t = 0; uniform(t < used); ++t) {
     const int64 tree = first_tree + t;
     const uint8* current = leaf_indices + (first_tree + order[tree]) * n;
+    float* global = global_sums + tree * LK;
+    const float* total = alone ? sums : global;
 
-    // sum the residuals in each leaf
-    if (t == 0) pass.run<false, true>(previous, current, no_sum);
-    else pass.run<true, true>(previous, current, no_sum);
-    __syncthreads();
+    int chunk = *next_chunk;
+    bool claimed_chunk = uniform(chunk < s.chunks);
+    do {
+      if (claimed_chunk) {
+        // sum the residuals in each leaf
+        if (t == 0) pass.run<false, true>(chunk, previous, current, no_sum);
+        else pass.run<true, true>(chunk, previous, current, no_sum);
+        __syncthreads();
 
-    // sum the columns of the histogram, and clear it for the next tree
-    for (int b = warp; b < LK; b += warps) {
-      float h = 0.0f;
-      if (lane < columns) {
-        h = histogram[(b << s.col_shift) + lane];
-        histogram[(b << s.col_shift) + lane] = 0.0f;
+        // sum the columns of the histogram, and clear it for the next chunk
+        for (int b = warp; b < LK; b += warps) {
+          float h = 0.0f;
+          if (lane < columns) {
+            h = histogram[(b << s.col_shift) + lane];
+            histogram[(b << s.col_shift) + lane] = 0.0f;
+          }
+          for (int o = 16; o > 0; o >>= 1) h += __shfl_xor_sync(0xffffffffu, h, o);
+          if (lane == 0) sums[b] = h;
+        }
+        __syncthreads();
+        if (alone) break;
+
+        // sum across chunks
+        for (int b = thread; b < LK; b += threads)
+          if (sums[b] != 0.0f) atomicAdd(&global[b], sums[b]);
       }
-      for (int o = 16; o > 0; o >>= 1) h += __shfl_xor_sync(0xffffffffu, h, o);
-      if (lane == 0) sums[b] = h;
-    }
-    __syncthreads();
-
-    // sum across blocks
-    const float* total = sums;
-    if (!alone) {
-      float* global = global_sums + tree * LK;
-      for (int b = thread; b < LK; b += threads)
-        if (sums[b] != 0.0f) atomicAdd(&global[b], sums[b]);
       __syncthreads();
       if (thread == 0) {
-        __threadfence();
-        atomicAdd(&arrived[tree], 1);
-        const volatile int* count = &arrived[tree];
-        while (*count < s.blocks_per_row) {}
+        if (claimed_chunk) {
+          __threadfence();
+          atomicAdd(&done[t], 1);
+        }
+        *next_chunk = wait_or_claim(&claimed[t], &done[t], s.chunks);
         __threadfence();
       }
       __syncthreads();
-      total = global;
-    }
+      chunk = *next_chunk;
+      claimed_chunk = uniform(chunk < s.chunks);
+    } while (claimed_chunk);
 
     // accept or reject the move, and sample the value of the parent as a leaf
     const float* scalars = tree_terms + tree * NUM_TREE_TERMS;
@@ -472,7 +509,7 @@ extern "C" __global__ void loop_over_trees(
       const bool accept = scalars[ALLOWED] != 0.0f && scalars[LOGU] <= log_ratio;
       *prune = accept != grow;
       sample_leaf(factor, centered, nodes + 2 * K, value);
-      if (chunk == 0) {
+      if (write_output) {
         move_out[tree * 3] = accept;
         move_out[tree * 3 + 1] = *prune;
         move_out[tree * 3 + 2] = log_lk_ratio;
@@ -494,15 +531,23 @@ extern "C" __global__ void loop_over_trees(
       for (int c = 0; c < K; ++c) {
         const float v = (merged ? nodes[3 * K + c] : value[c]) / leaf_unit[c];
         const uint16 half = float_to_half(v);
-        if (chunk == 0) leaf_out[(tree * K + c) * L + b] = half;
+        if (write_output) leaf_out[(tree * K + c) * L + b] = half;
         delta[b * K + c] =
             (old[c] - leaf_unit[c] * half_to_float(half)) * (1.0f / resid_unit[c]);
       }
     }
+    // meanwhile the last thread, which has no leaves, claims a chunk for the next tree
+    if (!alone && thread == threads - 1) *next_chunk = atomicAdd(&claimed[t + 1], 1);
     __syncthreads();
     previous = current;
   }
 
   // update the residuals with the last tree
-  if (used > 0) pass.run<true, false>(previous, nullptr, no_sum);
+  while (uniform(used > 0 && *next_chunk < s.chunks)) {
+    pass.run<true, false>(*next_chunk, previous, nullptr, no_sum);
+    __syncthreads();
+    if (alone) break;
+    if (thread == 0) *next_chunk = atomicAdd(&claimed[used], 1);
+    __syncthreads();
+  }
 }
