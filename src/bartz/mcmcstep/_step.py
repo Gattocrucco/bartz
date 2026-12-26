@@ -33,7 +33,8 @@ from equinox import AbstractVar
 from jax import lax, named_call, random, tree, vmap
 from jax import numpy as jnp
 from jax.nn import log_softmax
-from jax.scipy.special import logsumexp
+from jax.numpy.linalg import eigh
+from jax.scipy.special import logsumexp, xlog1py
 from jaxtyping import (
     Array,
     Bool,
@@ -56,6 +57,7 @@ from bartz._jaxext import (
     forbid_x64,
     jit,
     minimal_unsigned_arange,
+    relocate_rows,
     sequential_vmap,
     sliced_map,
     solve_triangular,
@@ -81,6 +83,9 @@ from bartz.mcmcstep._state import (
     Wishart,
     chol_with_gersh,
     default_parallel_block_size,
+    get_axis_size,
+    initial_affluence_tree,
+    initial_count_tree,
     leaf_prior_precision,
     num_used_trees,
     parallel_min_blocks,
@@ -88,6 +93,7 @@ from bartz.mcmcstep._state import (
     scaled_error_cov_inv,
     shard_map_state,
     split_key_for_chains,
+    to_leaf_storage,
     used_trees_mask,
     vmap_chains,
 )
@@ -120,7 +126,7 @@ def step(key: Key[Array, ''], state: State) -> State:
     state can not be used any more after calling `step`. All this applies
     outside of `jax.jit`.
     """
-    keys = split(key, 5)
+    keys = split(key, 6)
 
     state = step_resid_inexact_integral(state)
     state = step_z(keys.pop(), state)
@@ -129,6 +135,7 @@ def step(key: Key[Array, ''], state: State) -> State:
     state = step_sum_trees_prior_cov_inv(keys.pop(), state)
     state = step_error_cov_inv(keys.pop(), state)
     state = step_sparse(keys.pop(), state)
+    state = step_stumps(keys.pop(), state)
     return step_config(state)
 
 
@@ -2357,7 +2364,7 @@ def step_error_cov_inv(key: Key[Array, ''], state: State) -> State:
 
 
 def leaf_scatter(
-    forest: Forest,
+    forest: Forest, *, where: Bool[Array, ' num_trees'] | None = None
 ) -> tuple[Int32[Array, ''], Float32[Array, ''] | Float32[Array, 'k k']]:
     """Count the leaves of the trees in use and sum their outer products.
 
@@ -2365,20 +2372,23 @@ def leaf_scatter(
     ----------
     forest
         The forest, with no chain axis.
+    where
+        The trees to consider, the ones in use if not specified.
 
     Returns
     -------
     count : Int32[Array, '']
-        The total number of leaves over the trees in use.
+        The total number of leaves over the trees.
     scatter : Float32[Array, ''] | Float32[Array, 'k k']
         The sum over the leaves of the outer product of the values, in data units.
     """
     # the value on the dangling right child of a pruned node mirrors the
     # parent's, so mask on the actual leaves only
     is_leaf = is_leaf_used(forest.split_tree)
-    used = used_trees_mask(forest)
-    if used is not None:
-        is_leaf &= used[:, None]
+    if where is None:
+        where = used_trees_mask(forest)
+    if where is not None:
+        is_leaf &= where[:, None]
     count = jnp.sum(is_leaf)
     leaf_tree = forest.leaf_tree
     if leaf_tree.ndim == 3:
@@ -2419,6 +2429,430 @@ def step_sum_trees_prior_cov_inv(key: Key[Array, ''], state: State) -> State:
                 state.forest, sum_trees_prior_cov_inv=replace(prior, value=prec)
             ),
         )
+
+
+class WhitenedLikelihood(Module):
+    """A Normal likelihood in coordinates that make the prior precision the identity.
+
+    The likelihood of ``x = unwhiten @ u`` is proportional to
+    ``exp(score' u - u' diag(prec) u / 2)``.
+    """
+
+    unwhiten: Float32[Array, ''] | Float32[Array, 'k k']
+    """The transformation from the whitened coordinates."""
+
+    prec: Float32[Array, ''] | Float32[Array, ' k']
+    """The likelihood precision of each whitened coordinate."""
+
+    score: Float32[Array, ''] | Float32[Array, ' k']
+    """The linear term of the log likelihood."""
+
+
+def whiten_likelihood(
+    prior_prec: Float32[Array, ''] | Float32[Array, 'k k'],
+    lik_prec: Float32[Array, ''] | Float32[Array, 'k k'],
+    score: Float32[Array, ''] | Float32[Array, ' k'],
+) -> WhitenedLikelihood:
+    """Diagonalize the likelihood ``exp(score' x - x' lik_prec x / 2)`` together with the prior precision of ``x``."""
+    if prior_prec.ndim == 0:
+        unwhiten = lax.rsqrt(prior_prec)
+        return WhitenedLikelihood(
+            unwhiten=unwhiten,
+            prec=lik_prec * jnp.square(unwhiten),
+            score=score * unwhiten,
+        )
+    else:
+        # with prior_prec = L L', the likelihood precision of L' x is
+        # L^-1 lik_prec L^-T = U diag(prec) U', so x = L^-T U u
+        L = chol_with_gersh(prior_prec)
+        half = solve_triangular(L, lik_prec, lower=True)
+        prec, U = eigh(solve_triangular(L, half.mT, lower=True))
+        unwhiten = solve_triangular(L, U, trans='T', lower=True)
+        return WhitenedLikelihood(
+            unwhiten=unwhiten, prec=jnp.maximum(prec, 0.0), score=unwhiten.T @ score
+        )
+
+
+def sum_over_data(
+    x: Shaped[Array, '*shape n'], data_sharded: bool
+) -> Float32[Array, '*shape']:
+    """Sum over the datapoints, across the shards if any."""
+    total = jnp.sum(x, axis=-1, dtype=jnp.float32)
+    if data_sharded:
+        total = lax.psum(total, 'data')
+    return total
+
+
+def stump_total_likelihood(
+    state: State, total: Float32[Array, ''] | Float32[Array, ' k']
+) -> tuple[
+    WhitenedLikelihood, Int32[Array, ''] | Float32[Array, ''] | Float32[Array, 'k k']
+]:
+    """Compute the likelihood of the total of the leaves of the lone roots.
+
+    Parameters
+    ----------
+    state
+        A BART mcmc state with no chain axis.
+    total
+        The current total of the leaves of the lone roots, in data units.
+
+    Returns
+    -------
+    lik : WhitenedLikelihood
+        The likelihood of the total, whitened w.r.t. the prior precision of the sum of trees.
+    prec_total : Int32[Array, ''] | Float32[Array, ''] | Float32[Array, 'k k']
+        The likelihood precision scale of all the datapoints together, like in a lone root of `Forest.prec_tree` (or `Forest.count_tree` without error scales).
+    """
+    data_sharded = state.config.data_sharded
+    if state.prec_scale is None:
+        prec_total = state.n_non_missing
+        scaled_resid = state.resid
+    else:
+        prec_total = sum_over_data(state.prec_scale, data_sharded)
+        scaled_resid = state.resid * state.prec_scale
+    resid_total = state.resid_unit * sum_over_data(scaled_resid, data_sharded)
+
+    # like the per-leaf sums in the loop over trees, these are in stored
+    # `prec_scale` units, folded into the error precision
+    error_cov_inv = scaled_error_cov_inv(state)
+    lik_prec = error_cov_inv * prec_total
+
+    # the residuals have the lone roots subtracted, so add their total back
+    if error_cov_inv.ndim == 0:
+        score = error_cov_inv * resid_total + lik_prec * total
+    elif resid_total.ndim == 2:
+        score = jnp.einsum('ab,ab->a', error_cov_inv, resid_total) + lik_prec @ total
+    else:
+        score = error_cov_inv @ resid_total + lik_prec @ total
+
+    prior_prec = state.forest.sum_trees_prior_cov_inv.value
+    return whiten_likelihood(prior_prec, lik_prec, score), prec_total
+
+
+def has_decision_nodes(
+    split_tree: UInt[Array, 'num_trees max_num_leaves'],
+) -> Bool[Array, ' num_trees']:
+    """Mark the trees that are not lone roots."""
+    return split_tree[:, 1].astype(bool)
+
+
+def stump_total(forest: Forest) -> Float32[Array, ''] | Float32[Array, ' k']:
+    """Sum the leaves of the lone roots of a forest with no chain axis, in data units."""
+    # the trees not in use have zero leaves
+    leaves = forest.leaf_tree[..., 0]
+    stump = ~has_decision_nodes(forest.split_tree)
+    total = jnp.sum(leaves, axis=0, where=per_tree(stump, leaves), dtype=jnp.float32)
+    return forest.leaf_unit * total
+
+
+def stump_count_logits(
+    forest: Forest,
+    lik: WhitenedLikelihood,
+    leaf_count: Int32[Array, ''],
+    leaf_scatter: Float32[Array, ''] | Float32[Array, 'k k'],
+) -> Float32[Array, ' num_trees_plus_1']:
+    """Compute the full conditional distribution of the number of lone roots in use.
+
+    The other trees and their leaves are given, while the leaves of the lone
+    roots are marginalized.
+
+    Parameters
+    ----------
+    forest
+        The forest, with no chain axis and at least one tree in use.
+    lik
+        The likelihood of the total of the leaves of the lone roots, see
+        `stump_total_likelihood`.
+    leaf_count
+    leaf_scatter
+        The number of leaves of the trees with decision nodes, and the sum of
+        the outer products of their values, see `leaf_scatter`.
+
+    Returns
+    -------
+    The log probability of each number of lone roots, starting from 0, up to a constant.
+
+    Notes
+    -----
+    All the terms are computed as differences from the current number of lone
+    roots, where the distribution has most of its mass, such that large values
+    do not cancel there.
+    """
+    assert forest.used_trees is not None
+    assert forest.used_trees_log_prior is not None
+    num_trees, _ = forest.split_tree.shape
+    num_non_stump = jnp.count_nonzero(has_decision_nodes(forest.split_tree))
+    stumps = jnp.arange(num_trees + 1)
+    trees = num_non_stump + stumps
+    ref_stumps = forest.used_trees - num_non_stump
+    ref_trees = forest.used_trees
+
+    # prior on the number of trees, zero past the maximum
+    ref = forest.used_trees_log_prior[forest.used_trees]
+    log_prior = forest.used_trees_log_prior.at[trees].get(
+        mode='fill', fill_value=-jnp.inf
+    ) - jnp.where(jnp.isfinite(ref), ref, 0.0)
+
+    # the number of ways to interleave the lone roots with the other trees,
+    # times the prior probability of the lone roots. Each additional lone root
+    # multiplies it by `trees / stumps * p_stump`, cumulated moving away from
+    # the current number of lone roots.
+    p_split = jnp.where(jnp.any(forest.max_split), forest.p_nonterminal[1], 0.0)
+    log_factor = jnp.log1p(num_non_stump / jnp.maximum(stumps, 1)) + jnp.log1p(-p_split)
+    above = stumps > ref_stumps
+    below = ~above & (stumps > 0)
+    up = jnp.cumsum(jnp.where(above, log_factor, 0.0))
+    down = jnp.cumsum(jnp.where(below, log_factor, 0.0)[::-1])[::-1]
+    log_ways = up - jnp.concatenate([down[1:], jnp.zeros(1)])
+
+    # prior density of the leaves of the other trees, whose precision is
+    # `trees` times the one of the sum of trees; without leaves, `trees` may
+    # be 0
+    prior_prec = forest.sum_trees_prior_cov_inv.value
+    # an infinite precision pins the leaves to zero
+    quad = jnp.sum(jnp.where(leaf_scatter == 0, 0.0, prior_prec * leaf_scatter))
+    excess = trees - ref_trees
+    num_values = leaf_count * lik.prec.size
+    log_leaves = xlog1py(num_values / 2, excess / ref_trees) - excess / 2 * quad
+
+    # marginal likelihood of the total of the leaves of the lone roots, which
+    # a priori has variance `stumps / trees` in each whitened coordinate
+    frac = (stumps / jnp.maximum(trees, 1))[:, None]
+    ref_frac = ref_stumps / ref_trees
+    ref_shrink = jnp.reciprocal(1 + ref_frac * lik.prec)
+    delta = (frac - ref_frac) * ref_shrink
+    log_lik = jnp.sum(
+        jnp.square(lik.score) * delta / (1 + frac * lik.prec)
+        - jnp.log1p(delta * lik.prec),
+        axis=-1,
+    )
+
+    return log_prior + log_ways + log_leaves + log_lik / 2
+
+
+class Relocation(Module):
+    """How to move the trees to keep the ones in use first, see `plan_relocation`."""
+
+    keep: Bool[Array, ' num_trees']
+    """The trees in use after the move."""
+
+    stump: Bool[Array, ' num_trees']
+    """The lone roots in use after the move."""
+
+    source: Int32[Array, ' num_trees']
+    """The index of the tree that ends up at each index."""
+
+    dest: Int32[Array, ' num_trees']
+    """The index each tree with decision nodes ends up at."""
+
+
+def plan_relocation(
+    non_stump: Bool[Array, ' num_trees'], used_trees: Int32[Array, '']
+) -> Relocation:
+    """Bring the trees with decision nodes within the first `used_trees` trees.
+
+    Those past `used_trees` take the place of the first lone roots, in order;
+    no tree moves if there are none.
+
+    Parameters
+    ----------
+    non_stump
+        The trees with decision nodes.
+    used_trees
+        The new number of trees in use, at least as many as `non_stump`.
+
+    Returns
+    -------
+    The trees to move.
+    """
+    (num_trees,) = non_stump.shape
+    trees = jnp.arange(num_trees)
+    keep = trees < used_trees
+    hole = keep & ~non_stump
+    mover = non_stump & ~keep
+    hole_at = jnp.flatnonzero(hole, size=num_trees, fill_value=0)
+    mover_at = jnp.flatnonzero(mover, size=num_trees, fill_value=0)
+    hole_rank = jnp.cumsum(hole) - 1
+    mover_rank = jnp.cumsum(mover) - 1
+    filled = hole & (hole_rank < jnp.count_nonzero(mover))
+    return Relocation(
+        keep=keep,
+        stump=hole & ~filled,
+        source=jnp.where(filled, mover_at[hole_rank], trees),
+        dest=jnp.where(mover, hole_at[mover_rank], trees),
+    )
+
+
+def per_tree(
+    x: Shaped[Array, ' num_trees'], like: Shaped[Array, ' num_trees *shape']
+) -> Shaped[Array, ' num_trees *ones']:
+    """Add trailing axes to `x` to broadcast it along the trees of `like`."""
+    return x.reshape(-1, *[1] * (like.ndim - 1))
+
+
+def sample_stump_leaves(
+    key: Key[Array, ''],
+    lik: WhitenedLikelihood,
+    stump: Bool[Array, ' num_trees'],
+    used_trees: Int32[Array, ''],
+) -> Float32[Array, ' num_trees'] | Float32[Array, 'num_trees k']:
+    """Draw the leaves of the lone roots from their full conditional.
+
+    Parameters
+    ----------
+    key
+        A jax random key.
+    lik
+        The likelihood of the total of the leaves, see `stump_total_likelihood`.
+    stump
+        The lone roots in use.
+    used_trees
+        The number of trees in use, at least 1.
+
+    Returns
+    -------
+    The leaves in data units, zero for the other trees.
+    """
+    keys = split(key)
+    (num_trees,) = stump.shape
+    num_stump = jnp.maximum(jnp.count_nonzero(stump), 1)
+
+    # the total, with prior variance `num_stump / used_trees` in each whitened
+    # coordinate
+    var = jnp.reciprocal(used_trees / num_stump + lik.prec)
+    total = lik.score * var + jnp.sqrt(var) * random.normal(keys.pop(), var.shape)
+
+    # given their total, the leaves are their iid prior draws but for the mean
+    noise = random.normal(keys.pop(), (num_trees, *var.shape))
+    mask = per_tree(stump, noise)
+    noise = jnp.where(mask, noise, 0.0)
+    noise -= jnp.sum(noise, axis=0) / num_stump
+    leaves = total / num_stump + noise * lax.rsqrt(used_trees.astype(jnp.float32))
+
+    if var.ndim:
+        leaves @= lik.unwhiten.T
+    else:
+        leaves *= lik.unwhiten
+    return jnp.where(mask, leaves, 0.0)
+
+
+@named_call
+def step_stumps(key: Key[Array, ''], state: State) -> State:
+    """
+    MCMC-update the number of trees in use, if it has a prior.
+
+    Replace the lone roots (stumps) in use with a new set of them: draw their
+    number from its full conditional given the trees with decision nodes, and
+    then their leaves.
+
+    Parameters
+    ----------
+    key
+        A jax random key.
+    state
+        A BART mcmc state.
+
+    Returns
+    -------
+    The new BART mcmc state.
+
+    Notes
+    -----
+    The new lone roots are not interleaved at random with the other trees, so
+    this is a valid update only in terms of the trees as an unordered set,
+    which requires visiting them in random order afterwards, see
+    `StepConfig.random_tree_scan`.
+    """
+    forest = state.forest
+    if forest.used_trees_log_prior is None:
+        return state
+    assert forest.used_trees is not None
+    assert state.config.used_trees_on_at is not None
+    keys = split(key)
+    active = state.config.steps_done >= state.config.used_trees_on_at
+
+    # the trees with decision nodes are given, the other trees in use are the
+    # lone roots to replace
+    non_stump = has_decision_nodes(forest.split_tree)
+    num_non_stump = jnp.count_nonzero(non_stump)
+    old_total = stump_total(forest)
+
+    # draw the number of lone roots
+    lik, prec_total = stump_total_likelihood(state, old_total)
+    logits = stump_count_logits(forest, lik, *leaf_scatter(forest, where=non_stump))
+    num_stump = categorical(keys.pop(), logits)
+    num_stump = jnp.where(active, num_stump, forest.used_trees - num_non_stump)
+    used_trees = num_non_stump + num_stump
+
+    # make room for the trees with decision nodes within the trees in use
+    move = plan_relocation(non_stump, used_trees)
+
+    def permute(
+        x: Shaped[Array, ' num_trees *shape'],
+    ) -> Shaped[Array, ' num_trees *shape']:
+        return x[move.source, ...]
+
+    def permute_or_reset(
+        x: Shaped[Array, ' num_trees *shape'] | None,
+        unused: Shaped[Array, '*shape'] | None = None,
+    ) -> Shaped[Array, ' num_trees *shape'] | None:
+        """Move the trees, and set the ones not in use anymore to `unused` if given."""
+        if x is None:
+            return None
+        elif unused is None:
+            return permute(x)
+        else:
+            return jnp.where(per_tree(move.keep, x), permute(x), unused.astype(x.dtype))
+
+    # draw the leaves of the lone roots; like the zeros of the trees not in
+    # use, they fill the whole tree, because a pending prune still splits the
+    # datapoints between the first two leaf indices
+    leaves = sample_stump_leaves(keys.pop(), lik, move.stump, used_trees)
+    leaves = to_leaf_storage(leaves[..., None], state)
+    new = move.stump | ~move.keep
+    leaf_tree = jnp.where(
+        per_tree(new, forest.leaf_tree), leaves, permute(forest.leaf_tree)
+    )
+
+    # the caches of a tree not in use are the ones of a lone root with no
+    # pending prune
+    _, max_num_leaves = forest.split_tree.shape
+    *_, n = state.resid.shape
+    n *= get_axis_size(state.config.mesh, 'data')
+    root_shape = (max_num_leaves,)
+    root_affluence = initial_affluence_tree(
+        root_shape, n, forest.min_points_per_decision_node, forest.max_split
+    )
+    root_count = initial_count_tree(root_shape, n)
+    root_prec = jnp.zeros(root_shape).at[0].set(1.0) * jnp.expand_dims(prec_total, -1)
+
+    # the leaf indices of the trees not in use anymore are zeroed
+    leaf_indices = relocate_rows(
+        forest.leaf_indices, move.dest, used_trees, forest.used_trees
+    )
+
+    forest = replace(
+        forest,
+        used_trees=used_trees,
+        var_tree=permute(forest.var_tree),
+        split_tree=permute_or_reset(forest.split_tree, jnp.zeros(root_shape)),
+        affluence_tree=permute_or_reset(forest.affluence_tree, root_affluence),
+        leaf_tree=jnp.where(active, leaf_tree, forest.leaf_tree),
+        leaf_indices=leaf_indices,
+        to_prune=move.keep & permute(forest.to_prune),
+        move_node=permute(forest.move_node),
+        tree_life=jnp.where(active & move.stump, 0, permute(forest.tree_life)),
+        count_tree=permute_or_reset(forest.count_tree, root_count),
+        prec_tree=permute_or_reset(forest.prec_tree, root_prec),
+        log_trans_prior=permute_or_reset(forest.log_trans_prior),
+        log_likelihood=permute_or_reset(forest.log_likelihood),
+    )
+
+    # replace the old lone roots with the new ones in the residuals
+    delta = jnp.where(active, old_total - stump_total(forest), 0.0) / state.resid_unit
+    resid = state.resid + delta[..., None].astype(state.resid.dtype)
+    return replace(state, forest=forest, resid=resid)
 
 
 @named_call

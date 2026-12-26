@@ -28,7 +28,7 @@ from dataclasses import fields, replace
 
 from jax import lax, random
 from jax import numpy as jnp
-from jaxtyping import Array, Float, Float32, Key
+from jaxtyping import Array, Float32, Key
 
 from bartz._jaxext import field, jit, solve_triangular, split
 from bartz.debug._prior import (
@@ -50,6 +50,7 @@ from bartz.mcmcstep._state import (
     num_used_trees,
     outcome_target,
     split_key_for_chains,
+    to_leaf_storage,
     used_trees_mask,
     vmap_chains,
 )
@@ -281,25 +282,6 @@ def sample_precision(
         else:
             value, chol = sample_wishart(key, prior.nu, prior.rate)
         return replace(prior, value=value), chol
-
-
-def to_leaf_storage(
-    leaves: Float32[Array, 'num_trees *k max_num_leaves'], state: State
-) -> Float[Array, 'num_trees *k max_num_leaves']:
-    """Convert the leaves to the storage units and dtype of `Forest.leaf_tree`."""
-    forest = state.forest
-    leaves /= forest.leaf_unit[..., None]
-
-    q = state.config.leaf_quantization
-    if q is not None:
-        # same grid as in `bartz.mcmcstep.step`
-        nmant = jnp.finfo(state.resid.dtype).nmant
-        quantum = (state.resid_eff_scale / forest.leaf_unit) * 2.0 ** (q - nmant)
-        leaves = jnp.round(leaves / quantum[..., None]) * quantum[..., None]
-
-    finfo = jnp.finfo(forest.leaf_tree.dtype)
-    leaves = lax.reduce_precision(leaves, finfo.nexp, finfo.nmant)
-    return leaves.astype(forest.leaf_tree.dtype)
 
 
 @jit(donate_argnums=(1,))

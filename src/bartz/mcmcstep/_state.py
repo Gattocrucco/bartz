@@ -1734,7 +1734,7 @@ def initial_resid(  # noqa: PLR0917, `_LazyArray` passes arguments by position
 def initial_affluence_tree(
     shape: tuple[int, ...],
     n: int,
-    min_points_per_decision_node: int | None,
+    min_points_per_decision_node: int | Integer[ArrayLike, ''] | None,
     max_split: UInt[Array, ' p'],
 ) -> Shaped[Array, '...']:
     """Create the initial value of `Forest.affluence_tree`."""
@@ -2530,6 +2530,25 @@ def leaf_prior_precision(forest: Forest) -> Float32[Array, ''] | Float32[Array, 
     """
     used_trees = jnp.maximum(num_used_trees(forest), 1)
     return forest.sum_trees_prior_cov_inv.value * used_trees
+
+
+def to_leaf_storage(
+    leaves: Float32[Array, 'num_trees *k leaves'], state: State
+) -> Float[Array, 'num_trees *k leaves']:
+    """Convert leaves in data units to the storage units and dtype of `Forest.leaf_tree`."""
+    forest = state.forest
+    leaves /= forest.leaf_unit[..., None]
+
+    q = state.config.leaf_quantization
+    if q is not None:
+        # same grid as in `bartz.mcmcstep.step`
+        nmant = jnp.finfo(state.resid.dtype).nmant
+        quantum = (state.resid_eff_scale / forest.leaf_unit) * 2.0 ** (q - nmant)
+        leaves = jnp.round(leaves / quantum[..., None]) * quantum[..., None]
+
+    finfo = jnp.finfo(forest.leaf_tree.dtype)
+    leaves = lax.reduce_precision(leaves, finfo.nexp, finfo.nmant)
+    return leaves.astype(forest.leaf_tree.dtype)
 
 
 def outcome_target(state: State) -> Float32[Array, ' n'] | Float32[Array, 'k n']:
