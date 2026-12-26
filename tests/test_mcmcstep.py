@@ -70,7 +70,7 @@ from jaxtyping import (
     jaxtyped,
 )
 from pytest import FixtureRequest, Subtests  # noqa: PT013
-from scipy import special, stats
+from scipy import linalg, special, stats
 from scipy.stats import chi2, ks_1samp, ks_2samp
 
 from bartz._jaxext import (
@@ -133,6 +133,7 @@ from bartz.mcmcstep._state import (
     StepConfig,
     chol_with_gersh,
     default_parallel_block_size,
+    eigh,
     inv_via_chol_with_gersh,
     leaf_prior_precision,
     outcome_target,
@@ -4762,6 +4763,34 @@ def test_chol_with_gersh_singular() -> None:
     L = chol_with_gersh(mat)
     assert jnp.all(jnp.isfinite(L))
     assert_close_matrices(L @ L.T, mat, rtol=1e-4)
+
+
+@pytest.mark.parametrize('k', [3, 6])
+def test_eigh(keys: split, k: int) -> None:
+    """Check `eigh` diagonalizes both matrices, with the eigenvalues of scipy."""
+
+    def random_matrix(key: Key[Array, '']) -> Float32[Array, 'k k']:
+        x = random.normal(key, (k, 4 * k))
+        return x @ x.T
+
+    a = random_matrix(keys.pop())
+    b = random_matrix(keys.pop())
+    w, v = eigh(a, b)
+
+    a = numpy.asarray(a, numpy.float64)
+    b = numpy.asarray(b, numpy.float64)
+    w = numpy.asarray(w, numpy.float64)
+    v = numpy.asarray(v, numpy.float64)
+    assert_close_matrices(v.T @ b @ v, numpy.eye(k), rtol=1e-5)
+    assert_close_matrices(v.T @ a @ v, numpy.diag(w), rtol=1e-5)
+    assert_close_matrices(w, linalg.eigh(a, b, eigvals_only=True), rtol=1e-5)
+
+
+def test_eigh_singular() -> None:
+    """Check `eigh` gives a finite result if the second matrix is singular."""
+    w, v = eigh(jnp.eye(5), jnp.ones((5, 5)))
+    assert jnp.all(jnp.isfinite(w))
+    assert jnp.all(jnp.isfinite(v))
 
 
 @jit

@@ -2387,6 +2387,36 @@ def inv_via_chol_with_gersh(
     return solve_triangular(L, Ltinv.mT, trans='T', lower=True)
 
 
+def eigh(
+    a: Float32[Array, 'k k'], b: Float32[Array, 'k k']
+) -> tuple[Float32[Array, ' k'], Float32[Array, 'k k']]:
+    """Diagonalize two symmetric matrices together, like `jax.scipy.linalg.eigh` with `b`.
+
+    Parameters
+    ----------
+    a
+        A symmetric matrix.
+    b
+        A symmetric positive definite matrix.
+
+    Returns
+    -------
+    w : Float32[Array, ' k']
+        The eigenvalues of ``a v = w b v``, in ascending order.
+    v : Float32[Array, 'k k']
+        The eigenvectors in the columns, with ``v.T @ b @ v = I`` and ``v.T @ a @ v = diag(w)``.
+    """
+    # not the library function, because it takes `b` only since jax 0.12, and
+    # because it factors `b` with a plain Cholesky, which fails if `b` is
+    # ill-conditioned
+
+    # with b = L L', L^-1 a L^-T = U diag(w) U', so v = L^-T U
+    L = chol_with_gersh(b)
+    half = solve_triangular(L, a, lower=True)
+    w, U = jnp.linalg.eigh(solve_triangular(L, half.mT, lower=True))
+    return w, solve_triangular(L, U, trans='T', lower=True)
+
+
 # The chain decorators below are generic over the state type, so that they
 # preserve `State` subclasses.
 # WORKAROUND(python<3.12): replace with PEP 695 type parameters on the

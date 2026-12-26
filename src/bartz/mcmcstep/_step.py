@@ -33,7 +33,6 @@ from equinox import AbstractVar
 from jax import lax, named_call, random, tree, vmap
 from jax import numpy as jnp
 from jax.nn import log_softmax
-from jax.numpy.linalg import eigh
 from jax.scipy.special import logsumexp, xlog1py
 from jaxtyping import (
     Array,
@@ -83,6 +82,7 @@ from bartz.mcmcstep._state import (
     Wishart,
     chol_with_gersh,
     default_parallel_block_size,
+    eigh,
     get_axis_size,
     initial_affluence_tree,
     initial_count_tree,
@@ -2462,12 +2462,7 @@ def whiten_likelihood(
             score=score * unwhiten,
         )
     else:
-        # with prior_prec = L L', the likelihood precision of L' x is
-        # L^-1 lik_prec L^-T = U diag(prec) U', so x = L^-T U u
-        L = chol_with_gersh(prior_prec)
-        half = solve_triangular(L, lik_prec, lower=True)
-        prec, U = eigh(solve_triangular(L, half.mT, lower=True))
-        unwhiten = solve_triangular(L, U, trans='T', lower=True)
+        prec, unwhiten = eigh(lik_prec, prior_prec)
         return WhitenedLikelihood(
             unwhiten=unwhiten, prec=jnp.maximum(prec, 0.0), score=unwhiten.T @ score
         )
