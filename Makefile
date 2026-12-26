@@ -77,6 +77,8 @@ help:
 	@echo "- tests: run unit tests on cpu, saving coverage information"
 	@echo "- tests-single-cpu: like \`tests\` but with a single jax cpu device"
 	@echo "- tests-old: run unit tests on cpu with oldest supported python and dependencies"
+	@echo '- tests-jax-key: print the key of the jax compilation cache of `tests`'
+	@echo '- tests-old-jax-key: print the key of the jax compilation cache of `tests-old`'
 	@echo '- tests-gpu: like `tests` but on gpu'
 	@echo '- tests-gpu-old: like `tests-old` but on gpu'
 	@echo '- tests-modal: like `tests-gpu` but on a cloud gpu with Modal'
@@ -216,6 +218,17 @@ tests-single-cpu:
 .PHONY: tests-old
 tests-old:
 	$(TESTS_CPU_VARS) $(UV_RUN_OLD) $(TESTS_CPU_COMMAND) $(ARGS)
+
+# Print a key that is the same on two machines if `tests` (or `tests-old`) can
+# use on one the jax compilation cache written on the other. CI uses it to pick
+# the cache to restore. Run with `make --silent` to print only the key.
+.PHONY: tests-jax-key
+tests-jax-key:
+	JAX_PLATFORMS=cpu $(UV_RUN) python -m config.jax_cache_key
+
+.PHONY: tests-old-jax-key
+tests-old-jax-key:
+	JAX_PLATFORMS=cpu $(UV_RUN_OLD) python -m config.jax_cache_key
 
 .PHONY: tests-gpu
 tests-gpu:
