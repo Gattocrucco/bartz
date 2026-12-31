@@ -1448,8 +1448,73 @@ The last update of the sweep changes $m$ through the lone roots
 (\S\ref{sec:mv-tree-prior}), each of which adds its single leaf to $f$
 everywhere. It replaces all the lone roots at once with a new set of them,
 of any size, given the other trees, the ones with decision nodes, and their
-leaves. Let $m_+$ be the number of the latter and $m_0$ the number of lone
-roots, so that $m = m_+ + m_0$, and let
+leaves: it draws first how many they are, with their leaves integrated out
+(Proposition~\ref{prop:mv-num-trees}), then their leaves
+(Proposition~\ref{prop:mv-stumps-leaves}).
+
+Let $m_+$ be the number of trees with decision nodes and $m_0$ the number of
+lone roots, so that $m = m_+ + m_0$. Take the residuals without the lone
+roots,
+\begin{equation}
+	\label{eq:mv-stumps-resid}
+	\vr_{+i} \coloneqq \vyt_i - \sum_{t : |L(T_t)| > 1} g(\vx_i; T_t, M_t),
+\end{equation}
+and the statistics \eqref{eq:mv-precision-sum}--\eqref{eq:mv-suffstats-B} of
+all the datapoints together, as for a leaf that holds them all:
+\begin{equation}
+	\label{eq:mv-stumps-suffstats}
+	\mP_\ast \coloneqq \sum_{i=1}^n \mP_i,
+	\qquad
+	\vB_\ast \coloneqq \sum_{i=1}^n \mP_i \vr_{+i}.
+\end{equation}
+Let $\vmu_1, \dots, \vmu_{m_0}$ be the leaves of the lone roots, and
+\begin{equation}
+	\label{eq:mv-stumps-sum}
+	\vc \coloneqq \sum_{j=1}^{m_0} \vmu_j
+\end{equation}
+their sum, which is what the lone roots add to $f$.
+
+\begin{prop}[Leaves of the lone roots]
+	\label{prop:mv-stumps-leaves}
+	Given $m_0 \ge 1$, the trees with decision nodes, their leaves, $\mLam$
+	and $\mLamf$, the sum of the leaves of the lone roots has distribution
+	\begin{equation}
+		\label{eq:mv-stumps-total}
+		\vc \mid m_0, \cdots \sim
+		\N_k\left(V_\ast \vB_\ast, V_\ast\right),
+		\qquad
+		V_\ast \coloneqq \left(\frac{m}{m_0} \mLamf + \mP_\ast\right)^{-1},
+	\end{equation}
+	and, given $\vc$, the leaves are distributed as
+	\begin{gather}
+		\label{eq:mv-stumps-leaf-draw}
+		\vmu_j = \frac{\vc}{m_0} + \vzeta_j - \bar\vzeta,
+		\qquad
+		\bar\vzeta \coloneqq \frac{1}{m_0} \sum_{j=1}^{m_0} \vzeta_j,
+		\\
+		\vzeta_1, \dots, \vzeta_{m_0} \stackrel{\text{i.i.d.}}{\sim}
+		\N_k\left(\mathbf{0}, (m \mLamf)^{-1}\right),
+		\notag
+	\end{gather}
+	with the $\vzeta_j$ independent of $\vc$.
+\end{prop}
+
+\begin{proof}
+	Given $m_0$ and the other trees, the leaves of the lone roots are a
+	priori i.i.d.\ $\N_k(\mathbf{0}, (m \mLamf)^{-1})$, by
+	\eqref{eq:mv-leaf-prior}, and enter the likelihood through their sum
+	$\vc$ alone, like the leaf of a single tree that is a lone root, with
+	partial residuals \eqref{eq:mv-stumps-resid}. A priori
+	$\vc \sim \N_k(\mathbf{0}, \frac{m_0}{m} \mLamf^{-1})$, so
+	Proposition~\ref{prop:mv-leaf} with $\frac{m}{m_0} \mLamf$ in place of
+	$\mLamm$ gives \eqref{eq:mv-stumps-total}. Given $\vc$ the likelihood is
+	constant, so the leaves keep their prior conditional on their sum; the
+	deviations of i.i.d.\ Gaussians from their mean are independent of it, so
+	they can be drawn apart, as in \eqref{eq:mv-stumps-leaf-draw}.
+\end{proof}
+
+The distribution of $m_0$ also involves the leaves of the trees with
+decision nodes. Let
 \begin{equation}
 	\label{eq:mv-stumps-leaves}
 	L_+ \coloneqq \sum_{t : |L(T_t)| > 1} |L(T_t)|,
@@ -1457,20 +1522,7 @@ roots, so that $m = m_+ + m_0$, and let
 	Q_+ \coloneqq \sum_{t : |L(T_t)| > 1} \sum_{\ell \in L(T_t)}
 	\vmu_\ell \vmu_\ell^\top
 \end{equation}
-be $L$ and $Q$ of \eqref{eq:mv-Lamf-count} without the lone roots. Take the
-residuals without the lone roots,
-\begin{equation}
-	\label{eq:mv-stumps-resid}
-	\vr_i \coloneqq \vyt_i - \sum_{t : |L(T_t)| > 1} g(\vx_i; T_t, M_t),
-\end{equation}
-and the statistics \eqref{eq:mv-precision-sum}--\eqref{eq:mv-suffstats-B} of
-all the datapoints together, as for a leaf that holds them all:
-\begin{equation}
-	\label{eq:mv-stumps-suffstats}
-	\mP_\bullet \coloneqq \sum_{i=1}^n \mP_i,
-	\qquad
-	\vB_\bullet \coloneqq \sum_{i=1}^n \mP_i \vr_i.
-\end{equation}
+be $L$ and $Q$ of \eqref{eq:mv-Lamf-count} without the lone roots.
 
 \begin{prop}[Number of lone roots]
 	\label{prop:mv-num-trees}
@@ -1484,61 +1536,94 @@ all the datapoints together, as for a leaf that holds them all:
 		m^{k L_+ / 2} \exp\left(-\frac{m}{2} \tr(\mLamf Q_+)\right)
 		\\
 		 & \quad \cdot
-		\left|I_k + \frac{m_0}{m} \mLamf^{-1} \mP_\bullet\right|^{-1/2}
-		\exp\left(\frac{1}{2} \vB_\bullet^\top
-		\left(\frac{m}{m_0} \mLamf + \mP_\bullet\right)^{-1} \vB_\bullet\right),
+		\left|\frac{m}{m_0} \mLamf\right|^{1/2} |V_\ast|^{1/2}
+		\exp\left(\frac{1}{2} \vB_\ast^\top V_\ast \vB_\ast\right),
 		\notag
 	\end{align}
-	where the last line is $1$ for $m_0 = 0$. The total $\vc$ of the leaves
-	of the new lone roots is then
-	\begin{equation}
-		\label{eq:mv-stumps-total}
-		\vc \mid m_0, \cdots \sim
-		\N_k\left(V_\bullet \vB_\bullet, V_\bullet\right),
-		\qquad
-		V_\bullet^{-1} = \frac{m}{m_0} \mLamf + \mP_\bullet,
-	\end{equation}
-	and their leaves are $\vmu_j = \vc / m_0 + \vzeta_j - \bar\vzeta$, with
-	$\vzeta_1, \dots, \vzeta_{m_0}$ i.i.d.\
-	$\N_k(\mathbf{0}, (m \mLamf)^{-1})$ and $\bar\vzeta$ their mean.
+	where the last line is replaced by $1$ for $m_0 = 0$.
 \end{prop}
 
 \begin{proof}
-	Keep the trees with decision nodes in their order. What is left to
-	specify the forest is $m_0$, which $m_0$ of the $m$ trees are the lone
-	roots, and their leaves. The joint density \eqref{eq:mv-joint} depends on
-	these through the following factors.
-	\begin{itemize}
-		\item The prior $p(m)$.
-		\item Each lone root contributes
-		      $p(T_t \mid \vs) = p_{\mathrm{LR}}$. By the symmetry of
-		      \eqref{eq:mv-joint} the density is the same wherever the lone
-		      roots are, so summing over their $\binom{m}{m_0}$ placements
-		      multiplies it by their number.
-		\item The leaves of the other trees have density
+	The forest is specified by the trees with decision nodes and their
+	leaves, in their order, by $m_0$, by the set
+	$J \subseteq \{1, \dots, m\}$ of the positions of the lone roots amongst
+	the $m$ trees, with $|J| = m_0$, and by the leaves $\vmu_{1:m_0}$ of the
+	lone roots. The distribution of $m_0$ given the trees with decision
+	nodes is then the joint density \eqref{eq:mv-joint} summed over $J$ and
+	integrated over $\vmu_{1:m_0}$:
+	\begin{equation}
+		\label{eq:mv-stumps-marg}
+		p(m_0 \mid \cdots) \propto \sum_{|J| = m_0} \int
+		p(Y, Z, m, T_{1:m}, M_{1:m}, \mLam, \mLamf, \vs, \theta)
+		d\vmu_{1:m_0}.
+	\end{equation}
+	Each lone root has $p(T_t \mid \vs) = p_{\mathrm{LR}}$
+	\eqref{eq:mv-plr}, and together they add $\vc$ to $f$, so that
+	$\vyt_i - f(\vx_i) = \vr_{+i} - \vc$ in the likelihood \eqref{eq:mv-lik}.
+	As a function of $m_0$, $J$ and $\vmu_{1:m_0}$, the joint density is then
+	proportional to
+	\begin{align}
+		\label{eq:mv-stumps-joint}
+		 & p(m) p_{\mathrm{LR}}^{m_0}
+		\cdot \prod_{t : |L(T_t)| > 1} \prod_{\ell \in L(T_t)}
+		\N_k\left(\vmu_\ell; \mathbf{0}, (m \mLamf)^{-1}\right)
+		\\
+		 & \quad \cdot \prod_{j=1}^{m_0}
+		\N_k\left(\vmu_j; \mathbf{0}, (m \mLamf)^{-1}\right)
+		\cdot \prod_{i=1}^n p(\vr_{+i} \mid \vc, \mLam),
+		\notag
+	\end{align}
+	where $\vr_{+i} \mid \vc, \mLam \sim \N_k(\vc, \mP_i^{-1})$, as the
+	partial residuals \eqref{eq:mv-partial-lik} of a tree that is a lone root
+	with leaf $\vc$.
+	\begin{enumerate}
+		\item \eqref{eq:mv-stumps-joint} does not depend on $J$, by the
+		      symmetry of \eqref{eq:mv-joint}, so the sum over the
+		      $\binom{m}{m_0}$ values of $J$ multiplies it by their number.
+		\item In the first line, the density of the leaves of the trees
+		      with decision nodes is
 		      \begin{equation}
-			      \prod_{t, \ell} \N_k\left(\vmu_\ell; \mathbf{0},
-			      (m \mLamf)^{-1}\right) \propto m^{k L_+ / 2}
+			      \prod_{t : |L(T_t)| > 1} \prod_{\ell \in L(T_t)}
+			      \N_k\left(\vmu_\ell; \mathbf{0}, (m \mLamf)^{-1}\right)
+			      \propto m^{k L_+ / 2}
 			      \exp\left(-\frac{m}{2} \tr(\mLamf Q_+)\right),
 		      \end{equation}
-		      which depends on $m_0$ through their precision
-		      $\mLamm = m \mLamf$.
-		\item The lone roots enter the likelihood through their total $\vc$
-		      alone, like the leaf of a single tree that is a lone root,
-		      with partial residuals \eqref{eq:mv-stumps-resid}. A priori
-		      $\vc \sim \N_k(\mathbf{0}, \frac{m_0}{m} \mLamf^{-1})$, so
-		      integrating it out is Proposition~\ref{prop:mv-marglik} with
-		      $\frac{m}{m_0} \mLamf$ in place of $\mLamm$, whose terms that
-		      depend on $m_0$, in
-		      \eqref{eq:mv-marglik-b}--\eqref{eq:mv-marglik-c}, are the log
-		      of the last line of \eqref{eq:mv-stumps-fc}. Without lone
-		      roots, $\vc = \mathbf{0}$ and they are absent.
-	\end{itemize}
-	The same substitution in Proposition~\ref{prop:mv-leaf} gives
-	\eqref{eq:mv-stumps-total}. Given $\vc$ the likelihood is constant, so
-	the leaves keep their prior, i.i.d.\ $\N_k(\mathbf{0}, (m \mLamf)^{-1})$,
-	conditional on their sum; the deviations of i.i.d.\ Gaussians from their
-	mean are independent of it, so they can be drawn apart.
+		      since $|m \mLamf| = m^k |\mLamf|$ and
+		      $\vmu_\ell^\top \mLamf \vmu_\ell
+			      = \tr(\mLamf \vmu_\ell \vmu_\ell^\top)$.
+		\item Only the second line depends on $\vmu_{1:m_0}$. Its first
+		      factor is the density of i.i.d.\ Gaussians, whose sum $\vc$
+		      has distribution
+		      $\N_k(\mathbf{0}, \frac{m_0}{m} \mLamf^{-1})$, and its second
+		      factor depends on them through $\vc$ alone. Then, for
+		      $m_0 \ge 1$,
+		      \begin{align}
+			       & \int \prod_{j=1}^{m_0}
+			      \N_k\left(\vmu_j; \mathbf{0}, (m \mLamf)^{-1}\right)
+			      \prod_{i=1}^n p(\vr_{+i} \mid \vc, \mLam)
+			      d\vmu_{1:m_0}
+			      \\
+			       & \quad = \int \N_k\left(\vc; \mathbf{0},
+			      \frac{m_0}{m} \mLamf^{-1}\right)
+			      \prod_{i=1}^n p(\vr_{+i} \mid \vc, \mLam) d\vc
+			      \notag \\
+			       & \quad = C \left|\frac{m}{m_0} \mLamf\right|^{1/2}
+			      |V_\ast|^{1/2}
+			      \exp\left(\frac{1}{2} \vB_\ast^\top V_\ast \vB_\ast\right),
+			      \qquad
+			      C \coloneqq \prod_{i=1}^n
+			      p(\vr_{+i} \mid \mathbf{0}, \mLam),
+			      \notag
+		      \end{align}
+		      by Proposition~\ref{prop:mv-marglik} for a leaf that holds
+		      all the datapoints, with $\frac{m}{m_0} \mLamf$ in place of
+		      $\mLamm$: $\log C$ is \eqref{eq:mv-marglik-a} plus the first
+		      term of \eqref{eq:mv-marglik-c}, which do not depend on
+		      $m_0$. For $m_0 = 0$ there is nothing to integrate and
+		      $\vc = \mathbf{0}$, so the second line is $C$.
+	\end{enumerate}
+	The product of $p(m) p_{\mathrm{LR}}^{m_0}$ and of the results of the
+	three steps, without $C$, is \eqref{eq:mv-stumps-fc}.
 \end{proof}
 
 For the geometric prior \eqref{eq:mv-m-prior}, the first three factors of
@@ -1571,8 +1656,8 @@ from which it is enabled, with $m$ kept at its initial value before.
 The prior leaves out $m = 0$ (\S\ref{sec:mv-num-trees-prior}) because
 without trees the tree moves have nothing to act on, and the only way out is
 a draw of $m_0 \ge 1$, which the last line of \eqref{eq:mv-stumps-fc} weighs
-by $|I_k + \mLamf^{-1} \mP_\bullet|^{-1/2}$ if the outcome is centred, so
-that $\vB_\bullet = \mathbf{0}$: a chain that gets there stays for long.
+by $|\mLamf|^{1/2} |\mLamf + \mP_\ast|^{-1/2}$ if the outcome is centred, so
+that $\vB_\ast = \mathbf{0}$: a chain that gets there stays for long.
 
 \paragraph{Implementation.}
 $m$ is \texttt{Forest.used\_trees}, the trees in use being the first $m$ of
@@ -1583,13 +1668,13 @@ $-\infty$ at $m = 0$. Without the table $m$ is fixed, and without
 roots with zero leaves. The update is \texttt{step\_stumps} in
 \texttt{mcmcstep/\_step.py}:
 \begin{enumerate}
-	\item \texttt{stump\_total\_likelihood} computes $\mP_\bullet$ and
-	      $\vB_\bullet$, adding back the current lone roots to the running
+	\item \texttt{stump\_total\_likelihood} computes $\mP_\ast$ and
+	      $\vB_\ast$, adding back the current lone roots to the running
 	      residuals, and \texttt{whiten\_likelihood} changes coordinates to
 	      $\vc = U \vu$ with $U^\top \mLamf U = I_k$ and
-	      $U^\top \mP_\bullet U = \diag \vd$, where the last line of
+	      $U^\top \mP_\ast U = \diag \vd$, where the last line of
 	      \eqref{eq:mv-stumps-fc} factors over the components of
-	      $\tilde\vB = U^\top \vB_\bullet$ as
+	      $\tilde\vB = U^\top \vB_\ast$ as
 	      $\prod_j (1 + \frac{m_0}{m} d_j)^{-1/2}
 		      \exp\bigl(\frac{1}{2} \tilde B_j^2 \frac{m_0}{m} /
 		      (1 + \frac{m_0}{m} d_j)\bigr)$, and the $u_j$ are independent
@@ -1600,7 +1685,7 @@ roots with zero leaves. The update is \texttt{step\_stumps} in
 	      at the current $m_0$, to keep large terms from cancelling in
 	      single precision;
 	\item \texttt{sample\_stump\_leaves} draws the leaves of the new lone
-	      roots;
+	      roots by Proposition~\ref{prop:mv-stumps-leaves};
 	\item if $m$ decreases, \texttt{plan\_relocation} picks the trees with
 	      decision nodes to move in place of lone roots, and
 	      \texttt{relocate\_rows} moves their rows of
@@ -1771,7 +1856,7 @@ sweep, together with the prior.
 			                  from \eqref{eq:mv-theta-fc}.
 			            \item Number of trees: \texttt{step\_stumps} draws
 			                  from \eqref{eq:mv-stumps-fc} and
-			                  \eqref{eq:mv-stumps-total}.
+			                  \eqref{eq:mv-stumps-total}--\eqref{eq:mv-stumps-leaf-draw}.
 		            \end{itemize}
 	      \end{description}
 	\item[stochtree] Implements the univariate homoskedastic case with
