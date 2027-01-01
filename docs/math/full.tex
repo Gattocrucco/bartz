@@ -1680,10 +1680,12 @@ roots with zero leaves. The update is \texttt{step\_stumps} in
 		      (1 + \frac{m_0}{m} d_j)\bigr)$, and the $u_j$ are independent
 	      in \eqref{eq:mv-stumps-total};
 	\item \texttt{stump\_count\_logits} evaluates the log of
-	      \eqref{eq:mv-stumps-fc} for all $m_0$, with $L_+$ and $Q_+$ from
-	      \texttt{leaf\_scatter}, each term as a difference from its value
-	      at the current $m_0$, to keep large terms from cancelling in
-	      single precision;
+	      \eqref{eq:mv-stumps-fc} for all $m_0$, each term as a difference
+	      from its value at the current $m_0$, to keep large terms from
+	      cancelling in single precision. $L_+$ and $\tr(\mLamf Q_+)$ come
+	      from \texttt{leaf\_quad\_forms}, which does not form $Q_+$: it
+	      sums $\vmu_\ell^\top \mLamf \vmu_\ell$ over the leaves, more
+	      accurate in single precision if $\mLamf$ is ill-conditioned;
 	\item \texttt{sample\_stump\_leaves} draws the leaves of the new lone
 	      roots by Proposition~\ref{prop:mv-stumps-leaves};
 	\item if $m$ decreases, \texttt{plan\_relocation} picks the trees with

@@ -1,6 +1,6 @@
 # bartz/tests/test_mcmcstep.py
 #
-# Copyright (c) 2025-2026, The Bartz Contributors
+# Copyright (c) 2025-2027, The Bartz Contributors
 #
 # This file is part of bartz.
 #
@@ -162,6 +162,7 @@ from bartz.mcmcstep._step import (
     apply_moves_to_leaf_sums,
     cpu_at_once_is_faster,
     has_decision_nodes,
+    leaf_quad_forms,
     leaf_scatter,
     log_blocked_mass_tree,
     plan_relocation,
@@ -3173,7 +3174,7 @@ def stump_logits(state: State) -> Float32[Array, ' num_trees_plus_1']:
     forest = state.forest
     lik, _ = stump_total_likelihood(state, stump_total(forest))
     non_stump = has_decision_nodes(forest.split_tree)
-    return stump_count_logits(forest, lik, *leaf_scatter(forest, where=non_stump))
+    return stump_count_logits(forest, lik, *leaf_quad_forms(forest, non_stump))
 
 
 class StumpsModel(NamedTuple):
@@ -3370,6 +3371,75 @@ class TestStepStumps:
         likely = expected > -30
         assert likely.sum() > 2
         assert_close_matrices(logits[likely], expected[likely], atol=1e-3)
+
+    @float32_matmuls
+    def test_leaf_quad_forms(self, keys: split) -> None:
+        """The quadratic forms of the leaves are accurate if the precision is ill-conditioned.
+
+        The trace of the precision times the scatter matrix of the leaves would
+        be off by 1e-4 or more.
+        """
+        forest = init(**stumps_init_kw(keys.pop(), 'multivariate')).forest
+        num_trees, k, max_num_leaves = forest.leaf_tree.shape
+        reps = 20
+
+        # trees with all their leaves in use, some left out
+        split_tree = jnp.ones_like(forest.split_tree).at[:, 0].set(0)
+        where = jnp.arange(num_trees) % 4 != 0
+
+        # precisions with eigenvalues from 1 to 1e4, not aligned with the axes
+        eigvals = jnp.geomspace(1.0, 1e4, k)
+        eigvecs, _ = jnp.linalg.qr(random.normal(keys.pop(), (reps, k, k)))
+        prec = jnp.einsum('rab,b,rcb->rac', eigvecs, eigvals, eigvecs)
+
+        # leaves from their prior, in storage units, which are powers of 2
+        noise = random.normal(keys.pop(), (reps, num_trees, k, max_num_leaves))
+        sdev = lax.rsqrt(num_trees * eigvals)
+        leaf_tree = jnp.einsum('rab,b,rtbn->rtan', eigvecs, sdev, noise)
+        leaf_tree /= forest.leaf_unit[:, None]
+
+        def quad_forms(
+            leaf_tree: Float32[Array, 'num_trees k max_num_leaves'],
+            prec: Float32[Array, 'k k'],
+        ) -> tuple[Int32[Array, ''], Float32[Array, '']]:
+            prior = replace(forest.sum_trees_prior_cov_inv, value=prec)
+            other = replace(
+                forest,
+                split_tree=split_tree,
+                leaf_tree=leaf_tree,
+                sum_trees_prior_cov_inv=prior,
+            )
+            return leaf_quad_forms(other, where)
+
+        count, quad = jit(vmap(quad_forms))(leaf_tree, prec)
+
+        num_leaves = jnp.count_nonzero(where) * max_num_leaves
+        assert_array_equal(count, jnp.full(reps, num_leaves))
+
+        leaves = numpy.asarray(leaf_tree * forest.leaf_unit[:, None], numpy.float64)
+        expected = numpy.einsum(
+            'rtan,rab,rtbn,t->r',
+            leaves,
+            numpy.asarray(prec, numpy.float64),
+            leaves,
+            numpy.asarray(where),
+        )
+        assert_close_matrices(numpy.asarray(quad, numpy.float64), expected, rtol=3e-5)
+
+    @pytest.mark.parametrize('case', ['plain', 'multivariate'])
+    def test_leaf_quad_forms_infinite_precision(self, keys: split, case: str) -> None:
+        """Leaves pinned to zero by an infinite precision do not count."""
+        forest = init(**stumps_init_kw(keys.pop(), case)).forest
+        assert not jnp.any(forest.leaf_tree)
+        value = jnp.inf * forest.sum_trees_prior_cov_inv.value
+        if value.ndim:
+            value = jnp.where(jnp.eye(*value.shape, dtype=bool), value, 0.0)
+        prior = replace(forest.sum_trees_prior_cov_inv, value=value)
+        forest = replace(forest, sum_trees_prior_cov_inv=prior)
+        num_trees, _ = forest.split_tree.shape
+        count, quad = leaf_quad_forms(forest, jnp.ones(num_trees, bool))
+        assert count == num_trees
+        assert quad == 0
 
     @float32_matmuls
     def test_all_lone_roots(self, keys: split) -> None:

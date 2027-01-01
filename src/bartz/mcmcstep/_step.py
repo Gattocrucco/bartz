@@ -1,6 +1,6 @@
 # bartz/src/bartz/mcmcstep/_step.py
 #
-# Copyright (c) 2024-2026, The Bartz Contributors
+# Copyright (c) 2024-2027, The Bartz Contributors
 #
 # This file is part of bartz.
 #
@@ -2364,7 +2364,7 @@ def step_error_cov_inv(key: Key[Array, ''], state: State) -> State:
 
 
 def leaf_scatter(
-    forest: Forest, *, where: Bool[Array, ' num_trees'] | None = None
+    forest: Forest,
 ) -> tuple[Int32[Array, ''], Float32[Array, ''] | Float32[Array, 'k k']]:
     """Count the leaves of the trees in use and sum their outer products.
 
@@ -2372,23 +2372,20 @@ def leaf_scatter(
     ----------
     forest
         The forest, with no chain axis.
-    where
-        The trees to consider, the ones in use if not specified.
 
     Returns
     -------
     count : Int32[Array, '']
-        The total number of leaves over the trees.
+        The total number of leaves over the trees in use.
     scatter : Float32[Array, ''] | Float32[Array, 'k k']
         The sum over the leaves of the outer product of the values, in data units.
     """
     # the value on the dangling right child of a pruned node mirrors the
     # parent's, so mask on the actual leaves only
     is_leaf = is_leaf_used(forest.split_tree)
-    if where is None:
-        where = used_trees_mask(forest)
-    if where is not None:
-        is_leaf &= where[:, None]
+    used = used_trees_mask(forest)
+    if used is not None:
+        is_leaf &= used[:, None]
     count = jnp.sum(is_leaf)
     leaf_tree = forest.leaf_tree
     if leaf_tree.ndim == 3:
@@ -2540,11 +2537,55 @@ def stump_total(forest: Forest) -> Float32[Array, ''] | Float32[Array, ' k']:
     return forest.leaf_unit * total
 
 
+def leaf_quad_forms(
+    forest: Forest, where: Bool[Array, ' num_trees']
+) -> tuple[Int32[Array, ''], Float32[Array, '']]:
+    """Count the leaves of some trees and sum their quadratic forms in the prior precision of the sum of trees.
+
+    Parameters
+    ----------
+    forest
+        The forest, with no chain axis.
+    where
+        The trees to consider.
+
+    Returns
+    -------
+    count : Int32[Array, '']
+        The total number of leaves over the trees.
+    quad : Float32[Array, '']
+        The sum over the leaves of ``leaf' @ prec @ leaf``, in data units.
+    """
+    # only the actual leaves, see `leaf_scatter`
+    is_leaf = is_leaf_used(forest.split_tree) & where[:, None]
+    count = jnp.sum(is_leaf)
+    leaf_tree = forest.leaf_tree
+    kw: dict = dict(preferred_element_type=jnp.float32)
+
+    # an infinite precision pins the leaves to zero, so they do not count
+    prec = forest.sum_trees_prior_cov_inv.value
+    prec = jnp.where(jnp.isinf(prec), 0.0, prec)
+
+    # the units are powers of 2, so they scale the precision exactly
+    if leaf_tree.ndim == 3:
+        prec *= jnp.outer(forest.leaf_unit, forest.leaf_unit)
+        # one leaf at a time, not as the trace of the precision times their
+        # scatter matrix: if the precision is ill-conditioned the terms cancel,
+        # and the rounding errors of the leaves average out, while the ones of
+        # their sum do not. A single einsum would sum the leaves first.
+        half = jnp.einsum('ab,tbn->tan', prec, leaf_tree, **kw)
+        quad = jnp.einsum('tan,tan,tn->', leaf_tree, half, is_leaf, **kw)
+    else:
+        prec *= jnp.square(forest.leaf_unit)
+        quad = prec * jnp.einsum('tn,tn,tn->', leaf_tree, leaf_tree, is_leaf, **kw)
+    return count, quad
+
+
 def stump_count_logits(
     forest: Forest,
     lik: WhitenedLikelihood,
     leaf_count: Int32[Array, ''],
-    leaf_scatter: Float32[Array, ''] | Float32[Array, 'k k'],
+    leaf_quad: Float32[Array, ''],
 ) -> Float32[Array, ' num_trees_plus_1']:
     """Compute the full conditional distribution of the number of lone roots in use.
 
@@ -2559,9 +2600,9 @@ def stump_count_logits(
         The likelihood of the total of the leaves of the lone roots, see
         `stump_total_likelihood`.
     leaf_count
-    leaf_scatter
+    leaf_quad
         The number of leaves of the trees with decision nodes, and the sum of
-        the outer products of their values, see `leaf_scatter`.
+        their quadratic forms, see `leaf_quad_forms`.
 
     Returns
     -------
@@ -2603,12 +2644,9 @@ def stump_count_logits(
     # prior density of the leaves of the other trees, whose precision is
     # `trees` times the one of the sum of trees; without leaves, `trees` may
     # be 0
-    prior_prec = forest.sum_trees_prior_cov_inv.value
-    # an infinite precision pins the leaves to zero
-    quad = jnp.sum(jnp.where(leaf_scatter == 0, 0.0, prior_prec * leaf_scatter))
     excess = trees - ref_trees
     num_values = leaf_count * lik.prec.size
-    log_leaves = xlog1py(num_values / 2, excess / ref_trees) - excess / 2 * quad
+    log_leaves = xlog1py(num_values / 2, excess / ref_trees) - excess / 2 * leaf_quad
 
     # marginal likelihood of the total of the leaves of the lone roots, which
     # a priori has variance `stumps / trees` in each whitened coordinate
@@ -2774,7 +2812,7 @@ def step_stumps(key: Key[Array, ''], state: State) -> State:
 
     # draw the number of lone roots
     lik, prec_total = stump_total_likelihood(state, old_total)
-    logits = stump_count_logits(forest, lik, *leaf_scatter(forest, where=non_stump))
+    logits = stump_count_logits(forest, lik, *leaf_quad_forms(forest, non_stump))
     num_stump = categorical(keys.pop(), logits)
     num_stump = jnp.where(active, num_stump, forest.used_trees - num_non_stump)
     used_trees = num_non_stump + num_stump
