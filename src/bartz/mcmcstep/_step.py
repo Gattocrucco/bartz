@@ -27,6 +27,7 @@
 import math
 from dataclasses import replace
 from functools import partial
+from types import ModuleType
 from typing import Literal
 
 from equinox import AbstractVar
@@ -238,6 +239,14 @@ def accept_moves_and_sample_leaves(
     pso = accept_moves_parallel_stage(keys.pop(), state, moves)
     state, moves = accept_moves_sequential_stage(keys.pop(), pso)
     return accept_moves_final_stage(state, moves)
+
+
+def cuda_kernels(state: State) -> ModuleType | None:
+    """Return the module with the CUDA kernels if they are to be used."""
+    # not at the top of the file because `_cuda` imports the classes defined here
+    from bartz.mcmcstep import _cuda  # noqa: PLC0415
+
+    return _cuda if _cuda.use_kernels(state) else None
 
 
 class Counts(Module):
@@ -560,6 +569,22 @@ def update_leaf_indices_and_related_caches(
     -------
     The updated leaf indices and caches, for the deeper version of each tree (post-GROW, pre-PRUNE).
     """
+    kernels = cuda_kernels(state)
+    if kernels is None:
+        return _update_leaf_indices_and_related_caches(state, moves)
+    else:
+        return lax.platform_dependent(
+            state,
+            moves,
+            cpu=_update_leaf_indices_and_related_caches,
+            cuda=kernels.update_leaf_indices_and_related_caches,
+        )
+
+
+def _update_leaf_indices_and_related_caches(
+    state: State, moves: Moves
+) -> LeafIndicesAndRelatedCaches:
+    """Implement `update_leaf_indices_and_related_caches` in jax."""
     forest = state.forest  # alias for brevity
 
     # whether to count datapoints per leaf
@@ -1525,6 +1550,22 @@ def accept_moves_sequential_stage(
     unroll = pso.state.config.sequential_unroll if used_trees is None else True
     block_size = pso.state.config.sequential_block_size
 
+    kernels = cuda_kernels(pso.state)
+    if kernels is None or pso.state.config.data_sharded:
+        # with sharded data, the residuals are summed across devices at each
+        # tree, which a kernel can't do
+        cuda_loop = partial(
+            loop_over_trees,
+            unroll=unroll,
+            # the gpu takes larger blocks (4 instead of 2) because it checks
+            # the loop condition from the host. Higher than 2 is not reliable
+            # on cpu, sometimes it's much slower. Probably bad xla:cpu as
+            # usual.
+            block_size=4 if block_size is None else block_size,
+        )
+    else:
+        cuda_loop = kernels.loop_over_trees
+
     # Invoke the loop over trees differently depending on the device type. Both
     # the cpu and cuda branch are traced by jax, but only one is compiled by
     # xla.
@@ -1559,15 +1600,7 @@ def accept_moves_sequential_stage(
             # across the loop boundary.
             in_place=lambda _resid, at, _pts, _used_trees: at.leaf_indices,
         ),
-        cuda=partial(
-            loop_over_trees,
-            unroll=unroll,
-            # the gpu takes larger blocks (4 instead of 2) because it checks
-            # the loop condition from the host. Higher than 2 is not reliable
-            # on cpu, sometimes it's much slower. Probably bad xla:cpu as
-            # usual.
-            block_size=4 if block_size is None else block_size,
-        ),
+        cuda=cuda_loop,
     )
 
     # permute back output arrays with a tree axis to storage order
