@@ -450,6 +450,65 @@ class MinPointsCriterion(RejectionCriterion):
         return ok
 
 
+class ForestStructure(Module):
+    """The decision rules of forests, and how many of their trees are in use."""
+
+    trees: TreeStructure
+    """The decision rules of all the trees, with batch shape
+    ``(*batch, num_trees)``."""
+
+    used_trees: Int32[Array, '*batch'] | None
+    """The number of trees in use, which are the first ones. `None` if it is
+    not sampled."""
+
+
+class TreesInUseCriterion(RejectionCriterion):
+    """Accept the forests whose trees in use all satisfy a criterion."""
+
+    criterion: RejectionCriterion
+    """The criterion on a single tree."""
+
+    def accept(self, sample: ForestStructure) -> Bool[Array, '']:
+        """Check the trees in use of a single forest."""
+        assert sample.used_trees is not None
+        ok = vmap(self.criterion.accept)(sample.trees)
+        (num_trees,) = ok.shape
+        return jnp.all(ok | (jnp.arange(num_trees) >= sample.used_trees))
+
+
+def sample_free_trees(
+    key: Key[Array, ''],
+    shape: tuple[int, ...],
+    *,
+    max_split: UInt[Array, ' p'],
+    p_nonterminal: Float32[Array, ' d'],
+    log_s: Float32[Array, ' p'] | Float32[Array, '*batch p'] | None,
+) -> TreeStructure:
+    """Sample the decision rules of independent trees, see `sample_forest_structure`."""
+
+    def sample_one_tree(
+        key: Key[Array, ''], log_s: Float32[Array, ' p'] | None
+    ) -> tuple[UInt[Array, ' max_num_leaves'], UInt[Array, ' max_num_leaves']]:
+        tree = sample_tree_structure(
+            key, max_split=max_split, p_nonterminal=p_nonterminal, log_s=log_s
+        )
+        return tree.var_tree, tree.split_tree
+
+    if log_s is None:
+        signature = '()->(h),(h)'
+        excluded = {1}
+    else:
+        signature = '(),(p)->(h),(h)'
+        excluded = set()
+        log_s = log_s[..., None, :]  # broadcast over the trees
+
+    keys = random.split(key, shape)
+    var_tree, split_tree = jnp.vectorize(
+        sample_one_tree, excluded=excluded, signature=signature
+    )(keys, log_s)
+    return TreeStructure(var_tree=var_tree, split_tree=split_tree)
+
+
 @jit(static_argnames=('shape',))
 def sample_forest_structure(
     key: Key[Array, ''],
@@ -458,9 +517,10 @@ def sample_forest_structure(
     max_split: UInt[Array, ' p'],
     p_nonterminal: Float32[Array, ' d'],
     log_s: Float32[Array, ' p'] | Float32[Array, '*batch p'] | None = None,
+    used_trees_log_prior: Float32[Array, ' num_trees_plus_1'] | None = None,
     criterion: RejectionCriterion | None = None,
-) -> TreeStructure:
-    """Sample the decision rules of independent trees from the BART prior.
+) -> ForestStructure:
+    """Sample the decision rules of the trees of forests from the BART prior, and how many are in use.
 
     Parameters
     ----------
@@ -477,54 +537,82 @@ def sample_forest_structure(
         The logarithm of the unnormalized prior probability of splitting on each
         variable, either shared or with shape ``(*batch, p)``. If `None`,
         variables are chosen uniformly at random.
+    used_trees_log_prior
+        The logarithm of the unnormalized prior probability of each number of
+        trees in use, from 0 to ``num_trees``, before conditioning. If `None`,
+        the number of trees in use is not sampled, and all the trees count as
+        in use.
     criterion
-        If set, the trees are conditioned on satisfying it. This requires them
-        to be identically distributed, so `log_s` must be shared.
+        If set, the trees in use are conditioned on satisfying it. This
+        requires the trees to be identically distributed, so `log_s` must be
+        shared.
 
     Returns
     -------
-    The decision rules of the trees, with batch shape `shape`.
+    The decision rules of the trees, with batch shape `shape`, and the number of trees in use of each forest.
 
     Raises
     ------
     ValueError
         If `criterion` is set and `log_s` is not shared.
+
+    Notes
+    -----
+    The criterion conditions each forest as a whole, so it multiplies the
+    probability of a number of trees in use by the probability that as many
+    trees satisfy the criterion. The trees not in use are not conditioned.
     """
-    sample_one = partial(
-        sample_tree_structure, max_split=max_split, p_nonterminal=p_nonterminal
+    sample_trees = partial(
+        sample_free_trees, max_split=max_split, p_nonterminal=p_nonterminal, log_s=log_s
     )
 
+    def sample_used_trees(key: Key[Array, ''], num: int) -> Int32[Array, ' num']:
+        assert used_trees_log_prior is not None
+        keys = random.split(key, num)
+        return vmap(categorical, in_axes=(0, None))(keys, used_trees_log_prior)
+
     if criterion is None:
-
-        def onetree(
-            key: Key[Array, ''], log_s: Float32[Array, ' p'] | None
-        ) -> tuple[UInt[Array, ' max_num_leaves'], UInt[Array, ' max_num_leaves']]:
-            tree = sample_one(key, log_s=log_s)
-            return tree.var_tree, tree.split_tree
-
-        if log_s is None:
-            signature = '()->(h),(h)'
+        # the trees and their number are independent
+        keys = split_key(key)
+        trees = sample_trees(keys.pop(), shape)
+        if used_trees_log_prior is None:
+            used_trees = None
         else:
-            signature = '(),(p)->(h),(h)'
-            log_s = log_s[..., None, :]  # broadcast over the trees
-
-        keys = random.split(key, shape)
-        var_tree, split_tree = jnp.vectorize(
-            onetree, excluded=set() if log_s is not None else {1}, signature=signature
-        )(keys, log_s)
-        return TreeStructure(var_tree=var_tree, split_tree=split_tree)
+            *batch, _ = shape
+            used_trees = sample_used_trees(keys.pop(), math.prod(batch)).reshape(batch)
+        return ForestStructure(trees=trees, used_trees=used_trees)
 
     elif log_s is not None and log_s.ndim > 1:
         msg = 'conditioning on a criterion requires a shared `log_s`'
         raise ValueError(msg)
 
+    elif used_trees_log_prior is None:
+        # the trees are independent, so condition them one by one
+
+        def draw_trees(key: Key[Array, ''], num: int) -> TreeStructure:
+            return sample_trees(key, (num,))
+
+        trees = rejection_sample(key, draw_trees, criterion, math.prod(shape))
+        trees = tree.map(lambda x: x.reshape(*shape, *x.shape[1:]), trees)
+        return ForestStructure(trees=trees, used_trees=None)
+
     else:
+        # the criterion is on the trees in use, which ties them to their
+        # number, so condition whole forests: draw the number of trees and
+        # all the trees, and start over if one in use fails the criterion
+        *batch, num_trees = shape
 
-        def draw(key: Key[Array, ''], num: int) -> TreeStructure:
-            return vmap(partial(sample_one, log_s=log_s))(random.split(key, num))
+        def draw_forests(key: Key[Array, ''], num: int) -> ForestStructure:
+            keys = split_key(key)
+            return ForestStructure(
+                trees=sample_trees(keys.pop(), (num, num_trees)),
+                used_trees=sample_used_trees(keys.pop(), num),
+            )
 
-        trees = rejection_sample(key, draw, criterion, math.prod(shape))
-        return tree.map(lambda x: x.reshape(*shape, *x.shape[1:]), trees)
+        forests = rejection_sample(
+            key, draw_forests, TreesInUseCriterion(criterion), math.prod(batch)
+        )
+        return tree.map(lambda x: x.reshape(*batch, *x.shape[1:]), forests)
 
 
 @jit(static_argnames=('shape',))

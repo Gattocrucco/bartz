@@ -28,7 +28,7 @@ from dataclasses import fields, replace
 
 from jax import lax, random
 from jax import numpy as jnp
-from jaxtyping import Array, Float, Float32, Key
+from jaxtyping import Array, Float32, Key
 
 from bartz._jaxext import field, jit, solve_triangular, split
 from bartz.debug._prior import (
@@ -50,6 +50,7 @@ from bartz.mcmcstep._state import (
     num_used_trees,
     outcome_target,
     split_key_for_chains,
+    to_leaf_storage,
     used_trees_mask,
     vmap_chains,
 )
@@ -121,9 +122,10 @@ def sample_prior(key: Key[Array, ''], state: StateT) -> StateT:
     -----
     The minimum number of points per node restricts the prior support to the
     trees that satisfy the constraints on the data `State.X`. The trees are
-    sampled exactly by rejection. This does not work with a random
-    `Sparsity.log_s`, because then the constraints also change its marginal
-    distribution.
+    sampled exactly by rejection, together with `Forest.used_trees` if it has
+    a prior, because the restriction is on all the trees in use at once and so
+    favors fewer of them. This does not work with a random `Sparsity.log_s`,
+    because then the constraints also change its marginal distribution.
 
     The memory of the input state is re-used for the output state, so the input
     state can not be used any more, like with `bartz.mcmcstep.step`.
@@ -185,7 +187,10 @@ def sample_sparsity(key: Key[Array, ''], state: StateT) -> StateT:
 
 
 def sample_trees(key: Key[Array, ''], state: StateT) -> StateT:
-    """Draw the decision rules of the trees, of all chains at once."""
+    """Draw the decision rules of the trees, of all chains at once.
+
+    Draw `Forest.used_trees` too if it has a prior.
+    """
     forest = state.forest
     *shape, max_num_leaves = forest.split_tree.shape
 
@@ -204,16 +209,20 @@ def sample_trees(key: Key[Array, ''], state: StateT) -> StateT:
             min_points_per_leaf=forest.min_points_per_leaf,
         )
 
-    trees = sample_forest_structure(
+    forests = sample_forest_structure(
         key,
         tuple(shape),
         max_split=forest.max_split,
         p_nonterminal=p_nonterminal,
         log_s=forest.sparsity.log_s,
+        used_trees_log_prior=forest.used_trees_log_prior,
         criterion=criterion,
     )
 
+    trees = forests.trees
     forest = replace(forest, var_tree=trees.var_tree, split_tree=trees.split_tree)
+    if forests.used_trees is not None:
+        forest = replace(forest, used_trees=forests.used_trees)
     return replace(state, forest=forest)
 
 
@@ -273,25 +282,6 @@ def sample_precision(
         else:
             value, chol = sample_wishart(key, prior.nu, prior.rate)
         return replace(prior, value=value), chol
-
-
-def to_leaf_storage(
-    leaves: Float32[Array, 'num_trees *k max_num_leaves'], state: State
-) -> Float[Array, 'num_trees *k max_num_leaves']:
-    """Convert the leaves to the storage units and dtype of `Forest.leaf_tree`."""
-    forest = state.forest
-    leaves /= forest.leaf_unit[..., None]
-
-    q = state.config.leaf_quantization
-    if q is not None:
-        # same grid as in `bartz.mcmcstep.step`
-        nmant = jnp.finfo(state.resid.dtype).nmant
-        quantum = (state.resid_eff_scale / forest.leaf_unit) * 2.0 ** (q - nmant)
-        leaves = jnp.round(leaves / quantum[..., None]) * quantum[..., None]
-
-    finfo = jnp.finfo(forest.leaf_tree.dtype)
-    leaves = lax.reduce_precision(leaves, finfo.nexp, finfo.nmant)
-    return leaves.astype(forest.leaf_tree.dtype)
 
 
 @jit(donate_argnums=(1,))

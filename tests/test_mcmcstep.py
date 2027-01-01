@@ -1,6 +1,6 @@
 # bartz/tests/test_mcmcstep.py
 #
-# Copyright (c) 2025-2026, The Bartz Contributors
+# Copyright (c) 2025-2027, The Bartz Contributors
 #
 # This file is part of bartz.
 #
@@ -50,6 +50,7 @@ from jax import (
 from jax import numpy as jnp
 from jax.nn import logsumexp, softmax
 from jax.ops import segment_sum
+from jax.scipy.special import gammaln
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 from jax.tree_util import KeyPath, keystr
 from jax.typing import DTypeLike
@@ -69,7 +70,7 @@ from jaxtyping import (
     jaxtyped,
 )
 from pytest import FixtureRequest, Subtests  # noqa: PT013
-from scipy import special, stats
+from scipy import linalg, special, stats
 from scipy.stats import chi2, ks_1samp, ks_2samp
 
 from bartz._jaxext import (
@@ -89,6 +90,7 @@ from bartz.debug._prior import sample_s
 from bartz.grove import (
     evaluate_forest,
     is_actual_leaf,
+    is_leaf_used,
     tree_actual_depth,
     tree_depths,
     var_histogram,
@@ -106,6 +108,7 @@ from bartz.mcmcstep import (
     Wishart,
     _state,
     init,
+    make_num_trees_prior,
     make_p_nonterminal,
     step,
 )
@@ -130,12 +133,14 @@ from bartz.mcmcstep._state import (
     StepConfig,
     chol_with_gersh,
     default_parallel_block_size,
+    eigh,
     inv_via_chol_with_gersh,
     leaf_prior_precision,
     outcome_target,
     pow2_near_sqrt,
     round_to_pow2,
     search_divisor,
+    used_trees_mask,
 )
 from bartz.mcmcstep._step import (
     S,
@@ -156,10 +161,14 @@ from bartz.mcmcstep._step import (
     apply_moves_to_leaf_indices,
     apply_moves_to_leaf_sums,
     cpu_at_once_is_faster,
+    has_decision_nodes,
+    leaf_quad_forms,
     leaf_scatter,
     log_blocked_mass_tree,
+    plan_relocation,
     random_tree_order,
     sample_s_augmentation,
+    sample_stump_leaves,
     sample_wishart_posterior,
     scatter_logaddexp,
     set_leaf_pair,
@@ -167,11 +176,15 @@ from bartz.mcmcstep._step import (
     set_leaf_pair_select,
     step_error_cov_inv,
     step_s,
+    step_stumps,
     step_sum_trees_prior_cov_inv,
     step_theta,
     step_trees,
     step_z,
     stirling_remainder,
+    stump_count_logits,
+    stump_total,
+    stump_total_likelihood,
 )
 from bartz.testing import gen_data
 from tests.util import (
@@ -213,6 +226,7 @@ def _minimal_step_config() -> StepConfig:
     return StepConfig(
         steps_done=jnp.int32(0),
         sparse_on_at=None,
+        used_trees_on_at=None,
         resid_reduction_config=BatchedReduction(num_batches=None),
         count_reduction_config=BatchedReduction(num_batches=None),
         prec_reduction_config=BatchedReduction(num_batches=None),
@@ -2503,6 +2517,11 @@ def test_rebuild_derived(keys: split, case: str) -> None:
     for key in keys.pop(20):
         state = step(key, state)
 
+    assert_matches_rebuild(state)
+
+
+def assert_matches_rebuild(state: State) -> None:
+    """Check the caches of `state` against `rebuild_derived`."""
     # recalculate derived quantities in the state from scratch
     old_forest = state.forest
     rebuilt = rebuild_derived(copy_arrays(state))
@@ -2537,10 +2556,11 @@ def test_rebuild_derived(keys: split, case: str) -> None:
             apply(old_forest.prec_tree, old_forest.to_prune, old_forest.move_node),
             new_forest.prec_tree,
             rtol=1e-5,
+            reduce_rank=True,
         )
 
     # compare residuals
-    assert_close_matrices(state.resid, rebuilt.resid, rtol=1e-5)
+    assert_close_matrices(state.resid, rebuilt.resid, rtol=1e-5, reduce_rank=True)
 
 
 @pytest.mark.parametrize('kshape', [(), (2,)])
@@ -2589,11 +2609,21 @@ def assert_same_states(x: State, y: State, *, extra_trees: int = 0) -> None:
             assert b.shape[0] == num_trees + extra_trees, keystr(path)
             b = b[:num_trees, ...]
         if jnp.issubdtype(a.dtype, jnp.floating):
+            # the infinities match exactly; in numpy, the arrays may be on
+            # different devices
+            va, vb = numpy.asarray(a), numpy.asarray(b)
+            finite = numpy.isfinite(va)
+            assert_array_equal(finite, numpy.isfinite(vb), err_msg=keystr(path))
+            assert_array_equal(va[~finite], vb[~finite], err_msg=keystr(path))
             # some sums over the trees add the terms of the trees not in use,
             # and the gpu reductions are not deterministic, so the values
             # round differently
             assert_close_matrices(
-                a, b, rtol=1e-5, err_msg=keystr(path), reduce_rank=True
+                numpy.where(finite, va, 0),
+                numpy.where(finite, vb, 0),
+                rtol=1e-5,
+                err_msg=keystr(path),
+                reduce_rank=True,
             )
         else:
             assert_array_equal(a, b, err_msg=keystr(path))
@@ -3086,6 +3116,697 @@ class TestUsedTrees:
             init(**kw, used_trees=16, sequential_block_size=block_size)
 
 
+# number of trees for the tests of `step_stumps`, shared to reuse compiled code
+STUMPS_NUM_TREES = 16
+
+
+def stumps_init_kw(key: Key[Array, ''], case: str) -> dict:
+    """Arguments to `init` to sample the number of trees in use.
+
+    The cases are those of `case_init_kw`, plus 'error_scales', a multivariate
+    outcome with a separate error scale per component, 'missing', and 'narrow'
+    with leaves in half precision. About half of the trees are lone roots a
+    priori.
+    """
+    extra: dict
+    if case == 'narrow':
+        kw = case_init_kw(key, 'plain')
+        extra = dict(leaf_dtype=jnp.float16)
+    elif case == 'error_scales':
+        kw = case_init_kw(key, 'multivariate')
+        k, n = kw['y'].shape
+        extra = dict(error_scale=jnp.linspace(0.5, 2.0, k * n).reshape(k, n))
+    elif case == 'missing':
+        kw = case_init_kw(key, 'plain')
+        (n,) = kw['y'].shape
+        extra = dict(missing=jnp.arange(n) % 3 == 0)
+    else:
+        kw = case_init_kw(key, case)
+        extra = {}
+
+    # a prior without a pattern, that excludes a number of trees
+    num_trees = jnp.arange(STUMPS_NUM_TREES + 1.0)
+    log_prior = jnp.sin(num_trees) - 0.1 * num_trees
+    log_prior = log_prior.at[5].set(-jnp.inf)
+
+    return dict(
+        kw,
+        **extra,
+        num_trees=STUMPS_NUM_TREES,
+        used_trees=10,
+        used_trees_log_prior=log_prior,
+        random_tree_scan=True,
+        p_nonterminal=jnp.full(4, 0.5),
+    )
+
+
+def test_make_num_trees_prior() -> None:
+    """Each tree in use costs the same in log prior, and there is at least one."""
+    log_prior = make_num_trees_prior(num_trees=4, cost=0.5)
+    assert log_prior.dtype == jnp.float32
+    assert_array_equal(log_prior, jnp.array([-jnp.inf, -0.5, -1.0, -1.5, -2.0]))
+    default = make_num_trees_prior(num_trees=4)
+    assert_close_matrices(jnp.diff(default[1:]), jnp.full(3, -0.1), rtol=1e-6)
+
+
+def stump_logits(state: State) -> Float32[Array, ' num_trees_plus_1']:
+    """Compute the distribution `step_stumps` draws the number of lone roots from."""
+    forest = state.forest
+    lik, _ = stump_total_likelihood(state, stump_total(forest))
+    non_stump = has_decision_nodes(forest.split_tree)
+    return stump_count_logits(forest, lik, *leaf_quad_forms(forest, non_stump))
+
+
+class StumpsModel(NamedTuple):
+    """The model of the lone roots given the other trees, in float64 and data units."""
+
+    num_non_stump: int
+    """The number of trees with decision nodes."""
+
+    leaves: Float[numpy.ndarray, 'num_leaves k']
+    """The leaves of the trees with decision nodes."""
+
+    prior_cov: Float[numpy.ndarray, 'k k']
+    """The prior covariance of the sum of trees."""
+
+    resid: Float[numpy.ndarray, 'n k']
+    """The outcome minus the trees with decision nodes, without the missing datapoints."""
+
+    error_cov: Float[numpy.ndarray, 'n k k']
+    """The error covariance of each datapoint."""
+
+    @classmethod
+    def from_state(cls, state: State) -> 'StumpsModel':
+        """Extract the model from a state without a chain axis, bypassing its caches."""
+        forest = state.forest
+        non_stump = numpy.asarray(forest.split_tree)[:, 1] != 0
+        *kshape, _ = state.y.shape
+
+        def f64(x: Float[Array, '*shape'], *shape: int) -> Float[numpy.ndarray, '...']:
+            out = numpy.asarray(x, numpy.float64)
+            return out.reshape(shape) if shape else out
+
+        # the leaves of the trees with decision nodes
+        is_leaf = numpy.asarray(is_leaf_used(forest.split_tree)) & non_stump[:, None]
+        leaf_tree = f64(forest.leaf_tree * forest.leaf_unit[..., None])
+        if kshape:
+            leaf_tree = leaf_tree.swapaxes(1, 2)
+        leaves = leaf_tree[is_leaf].reshape(is_leaf.sum(), -1)
+
+        # evaluate those trees from their decision rules
+        mask = jnp.asarray(non_stump).reshape(-1, *[1] * (forest.leaf_tree.ndim - 1))
+        others = replace(forest, leaf_tree=jnp.where(mask, forest.leaf_tree, 0))
+        fit = evaluate_forest(state.X, others, sum_batch_axis=-1)
+        resid = outcome_target(state) - fit - forest.offset[..., None]
+        resid = f64(jnp.atleast_2d(resid)).T
+        n, k = resid.shape
+
+        # the error covariance of each datapoint
+        error_cov = numpy.linalg.inv(f64(state.error_cov_inv.value, k, k))
+        if state.error_scale is None:
+            scale = numpy.ones((n, k))
+        else:
+            scale = numpy.broadcast_to(f64(state.error_scale), (k, n)).T
+        error_cov = error_cov * scale[:, :, None] * scale[:, None, :]
+
+        # a datapoint is missing whole or not at all
+        if state.inv_sdev_scale is None:
+            keep = numpy.ones(n, bool)
+        else:
+            present = numpy.atleast_2d(numpy.asarray(state.inv_sdev_scale) != 0)
+            keep = present.all(axis=0)
+            assert_array_equal(keep, present.any(axis=0))
+
+        return cls(
+            num_non_stump=non_stump.sum().item(),
+            leaves=leaves,
+            prior_cov=numpy.linalg.inv(f64(forest.sum_trees_prior_cov_inv.value, k, k)),
+            resid=resid[keep],
+            error_cov=error_cov[keep],
+        )
+
+    def log_prob(self, num_stump: int, log_p_stump: float) -> float:
+        """Compute the log probability of the model with `num_stump` lone roots.
+
+        Up to a constant, without the prior on the number of trees. The leaves
+        of the lone roots are marginalized.
+        """
+        num_trees = self.num_non_stump + num_stump
+        n, k = self.resid.shape
+
+        # the lone roots add up to a constant shared by all the datapoints
+        total_cov = num_stump / max(num_trees, 1) * self.prior_cov
+        cov = numpy.zeros((n, k, n, k))
+        cov[numpy.arange(n), :, numpy.arange(n), :] = self.error_cov
+        cov += total_cov[None, :, None, :]
+        log_lik = stats.multivariate_normal.logpdf(
+            self.resid.ravel(), cov=cov.reshape(n * k, n * k)
+        )
+
+        if self.leaves.size:
+            log_leaves = stats.multivariate_normal.logpdf(
+                self.leaves, cov=self.prior_cov / num_trees
+            ).sum()
+        else:
+            log_leaves = 0.0
+
+        # the lone roots are interleaved with the other trees in any way
+        log_ways = special.gammaln(num_trees + 1) - special.gammaln(num_stump + 1)
+
+        return log_lik + log_leaves + log_ways + num_stump * log_p_stump
+
+    def leaves_posterior(
+        self, num_stump: int
+    ) -> tuple[
+        Float[numpy.ndarray, ' num_stump*k'],
+        Float[numpy.ndarray, 'num_stump*k num_stump*k'],
+    ]:
+        """Compute the mean and precision of the leaves of `num_stump` lone roots."""
+        num_trees = self.num_non_stump + num_stump
+        error_prec = numpy.linalg.inv(self.error_cov)
+        lik_prec = error_prec.sum(axis=0)
+        score = numpy.einsum('nab,nb->a', error_prec, self.resid)
+        prec = numpy.kron(
+            numpy.eye(num_stump), num_trees * numpy.linalg.inv(self.prior_cov)
+        ) + numpy.kron(numpy.ones((num_stump, num_stump)), lik_prec)
+        mean = numpy.linalg.solve(prec, numpy.tile(score, num_stump))
+        return mean, prec
+
+
+class TestStepStumps:
+    """Test `step_stumps`, the update of the number of trees in use."""
+
+    @pytest.fixture(
+        params=[
+            'plain',
+            'error_scale',
+            'missing',
+            'binary',
+            'multivariate',
+            'error_scales',
+            'leaf_prior',
+            'quantized',
+            'blocked',
+            'min_points',
+            'narrow',
+        ]
+    )
+    def case(self, request: FixtureRequest) -> str:
+        """Name a case of `stumps_init_kw`."""
+        return request.param
+
+    @pytest.fixture
+    def grown(self, keys: split, case: str) -> State:
+        """Make a state with a mix of lone roots and other trees, and prunes pending."""
+        state = init(**stumps_init_kw(keys.pop(), case), used_trees_on_at=5)
+        for key in keys.pop(10):
+            state = step(key, state)
+        forest = state.forest
+        num_non_stump = jnp.count_nonzero(has_decision_nodes(forest.split_tree)).item()
+        assert num_non_stump > 0
+
+        # the last step may have left no lone roots in use, so draw at least
+        # two, with a prior that allows a single number of trees
+        log_prior = nnone(forest.used_trees_log_prior)
+        used_trees = next(
+            used_trees
+            for used_trees in range(num_non_stump + 2, STUMPS_NUM_TREES + 1)
+            if jnp.isfinite(log_prior[used_trees])
+        )
+        only = jnp.where(jnp.arange(log_prior.size) == used_trees, 0.0, -jnp.inf)
+        state = replace(state, forest=replace(forest, used_trees_log_prior=only))
+        state = jit(step_stumps)(keys.pop(), state)
+        assert state.forest.used_trees == used_trees
+        forest = replace(state.forest, used_trees_log_prior=log_prior)
+        return replace(state, forest=forest)
+
+    # `step` runs under float32 matmuls; without it, gpu contracts via tf32
+    @float32_matmuls
+    def test_logits(self, grown: State) -> None:
+        """The distribution of the number of lone roots matches its definition."""
+        forest = grown.forest
+        logits = numpy.asarray(stump_logits(grown), numpy.float64)
+
+        model = StumpsModel.from_state(grown)
+        log_prior = numpy.asarray(nnone(forest.used_trees_log_prior), numpy.float64)
+        log_p_stump = math.log1p(-forest.p_nonterminal[1].item())
+        expected = numpy.full_like(logits, -numpy.inf)
+        for num_stump in range(STUMPS_NUM_TREES - model.num_non_stump + 1):
+            expected[num_stump] = log_prior[
+                model.num_non_stump + num_stump
+            ] + model.log_prob(num_stump, log_p_stump)
+
+        # the same numbers of lone roots are possible
+        possible = numpy.isfinite(expected)
+        assert_array_equal(numpy.isfinite(logits), possible)
+        assert possible.sum() > 2
+
+        # the logits are relative to the current number of lone roots
+        current = nnone(forest.used_trees).item() - model.num_non_stump
+        assert logits[current] == 0
+
+        # compare the probabilities that are not negligible
+        logits -= special.logsumexp(logits)
+        expected -= special.logsumexp(expected)
+        likely = expected > -30
+        assert likely.sum() > 2
+        assert_close_matrices(logits[likely], expected[likely], atol=1e-3)
+
+    @float32_matmuls
+    def test_leaf_quad_forms(self, keys: split) -> None:
+        """The quadratic forms of the leaves are accurate if the precision is ill-conditioned.
+
+        The trace of the precision times the scatter matrix of the leaves would
+        be off by 1e-4 or more.
+        """
+        forest = init(**stumps_init_kw(keys.pop(), 'multivariate')).forest
+        num_trees, k, max_num_leaves = forest.leaf_tree.shape
+        reps = 20
+
+        # trees with all their leaves in use, some left out
+        split_tree = jnp.ones_like(forest.split_tree).at[:, 0].set(0)
+        where = jnp.arange(num_trees) % 4 != 0
+
+        # precisions with eigenvalues from 1 to 1e4, not aligned with the axes
+        eigvals = jnp.geomspace(1.0, 1e4, k)
+        eigvecs, _ = jnp.linalg.qr(random.normal(keys.pop(), (reps, k, k)))
+        prec = jnp.einsum('rab,b,rcb->rac', eigvecs, eigvals, eigvecs)
+
+        # leaves from their prior, in storage units, which are powers of 2
+        noise = random.normal(keys.pop(), (reps, num_trees, k, max_num_leaves))
+        sdev = lax.rsqrt(num_trees * eigvals)
+        leaf_tree = jnp.einsum('rab,b,rtbn->rtan', eigvecs, sdev, noise)
+        leaf_tree /= forest.leaf_unit[:, None]
+
+        def quad_forms(
+            leaf_tree: Float32[Array, 'num_trees k max_num_leaves'],
+            prec: Float32[Array, 'k k'],
+        ) -> tuple[Int32[Array, ''], Float32[Array, '']]:
+            prior = replace(forest.sum_trees_prior_cov_inv, value=prec)
+            other = replace(
+                forest,
+                split_tree=split_tree,
+                leaf_tree=leaf_tree,
+                sum_trees_prior_cov_inv=prior,
+            )
+            return leaf_quad_forms(other, where)
+
+        count, quad = jit(vmap(quad_forms))(leaf_tree, prec)
+
+        num_leaves = jnp.count_nonzero(where) * max_num_leaves
+        assert_array_equal(count, jnp.full(reps, num_leaves))
+
+        leaves = numpy.asarray(leaf_tree * forest.leaf_unit[:, None], numpy.float64)
+        expected = numpy.einsum(
+            'rtan,rab,rtbn,t->r',
+            leaves,
+            numpy.asarray(prec, numpy.float64),
+            leaves,
+            numpy.asarray(where),
+        )
+        assert_close_matrices(numpy.asarray(quad, numpy.float64), expected, rtol=3e-5)
+
+    @pytest.mark.parametrize('case', ['plain', 'multivariate'])
+    def test_leaf_quad_forms_infinite_precision(self, keys: split, case: str) -> None:
+        """Leaves pinned to zero by an infinite precision do not count."""
+        forest = init(**stumps_init_kw(keys.pop(), case)).forest
+        assert not jnp.any(forest.leaf_tree)
+        value = jnp.inf * forest.sum_trees_prior_cov_inv.value
+        if value.ndim:
+            value = jnp.where(jnp.eye(*value.shape, dtype=bool), value, 0.0)
+        prior = replace(forest.sum_trees_prior_cov_inv, value=value)
+        forest = replace(forest, sum_trees_prior_cov_inv=prior)
+        num_trees, _ = forest.split_tree.shape
+        count, quad = leaf_quad_forms(forest, jnp.ones(num_trees, bool))
+        assert count == num_trees
+        assert quad == 0
+
+    @float32_matmuls
+    def test_all_lone_roots(self, keys: split) -> None:
+        """If the trees can not grow, their number follows its prior.
+
+        Their sum has the same distribution whatever their number.
+        """
+        state = init(**stumps_init_kw(keys.pop(), 'all_blocked'))
+        for key in keys.pop(3):
+            state = step(key, state)
+        forest = state.forest
+        assert not jnp.any(forest.split_tree)
+        assert jnp.any(forest.leaf_tree)
+
+        log_prior = nnone(forest.used_trees_log_prior)
+        expected = log_prior - log_prior[forest.used_trees]
+        possible = jnp.isfinite(expected)
+        logits = stump_logits(state)
+        assert_array_equal(jnp.isfinite(logits), possible)
+        assert_close_matrices(logits[possible], expected[possible], atol=1e-5)
+
+    @float32_matmuls
+    def test_too_few_points(self, keys: split) -> None:
+        """If the trees can not grow for lack of datapoints, each costs the prior probability of a lone root."""
+        kw = stumps_init_kw(keys.pop(), 'plain')
+        (n,) = kw['y'].shape
+        state = init(**kw, min_points_per_decision_node=n + 1)
+        for key in keys.pop(3):
+            state = step(key, state)
+        forest = state.forest
+        assert not jnp.any(forest.split_tree)
+
+        log_prior = nnone(forest.used_trees_log_prior)
+        log_p_stump = jnp.log1p(-forest.p_nonterminal[1])
+        expected = log_prior + jnp.arange(log_prior.size) * log_p_stump
+        expected -= expected[forest.used_trees]
+        possible = jnp.isfinite(expected)
+        logits = stump_logits(state)
+        assert_array_equal(jnp.isfinite(logits), possible)
+        assert_close_matrices(logits[possible], expected[possible], atol=1e-5)
+        assert_matches_rebuild(state)
+
+    @float32_matmuls
+    def test_leaves(self, keys: split, grown: State) -> None:
+        """The leaves of the lone roots follow their full conditional."""
+        lik, _ = stump_total_likelihood(grown, stump_total(grown.forest))
+        model = StumpsModel.from_state(grown)
+
+        # some lone roots anywhere amongst the trees
+        stump = jnp.zeros(STUMPS_NUM_TREES, bool).at[jnp.array([1, 4, 11])].set(True)
+        num_stump = jnp.count_nonzero(stump).item()
+        used_trees = jnp.int32(model.num_non_stump + num_stump)
+
+        num_samples = 10_000
+        sample = jit(vmap(sample_stump_leaves, in_axes=(0, None, None, None)))
+        leaves = sample(keys.pop(num_samples), lik, stump, used_trees)
+        assert not jnp.any(leaves[:, ~stump])
+        leaves = numpy.asarray(leaves[:, stump], numpy.float64)
+        leaves = leaves.reshape(num_samples, -1)
+
+        # standardize the samples with their expected distribution
+        mean, prec = model.leaves_posterior(num_stump)
+        z = (leaves - mean) @ numpy.linalg.cholesky(prec)
+        _, dim = z.shape
+        assert ks_1samp(z.ravel(), stats.norm.cdf).pvalue > 1e-4
+        sdev = 1 / math.sqrt(num_samples)
+        assert_close_matrices(z.mean(axis=0), numpy.zeros(dim), atol=4 * sdev)
+        assert_close_matrices(numpy.cov(z.T), numpy.eye(dim), atol=4 * sdev)
+
+    def test_relocation(self, keys: split) -> None:
+        """Only the trees with decision nodes past the trees in use move, before them."""
+        plan = jit(plan_relocation)
+        trees = numpy.arange(STUMPS_NUM_TREES, dtype=numpy.int32)
+        num_movers = set()
+        for key in keys.pop(50):
+            subkeys = split(key, 3)
+            non_stump = random.bernoulli(subkeys.pop(), 0.5, (STUMPS_NUM_TREES,))
+            num_non_stump = jnp.count_nonzero(non_stump).item()
+            used_trees = random.randint(
+                subkeys.pop(), (), num_non_stump, STUMPS_NUM_TREES + 1
+            )
+            move = tree.map(numpy.asarray, plan(non_stump, used_trees))
+
+            non_stump = numpy.asarray(non_stump)
+            keep = trees < used_trees.item()
+            mover = non_stump & ~keep
+            num_movers.add(mover.sum().item())
+            assert_array_equal(move.keep, keep)
+
+            # each tree with decision nodes ends up within the trees in use
+            new_non_stump = non_stump[move.source] & keep
+            assert_array_equal(numpy.sort(move.source[new_non_stump]), trees[non_stump])
+            assert_array_equal(move.stump, keep & ~new_non_stump)
+
+            # only the ones that were not move, in place of lone roots
+            moved = move.source != trees
+            assert moved.sum() == mover.sum()
+            assert not numpy.any(non_stump[moved])
+            assert_array_equal(move.dest != trees, mover)
+            assert_array_equal(move.source[move.dest[mover]], trees[mover])
+        assert len(num_movers) > 3
+
+    def test_keeps_other_trees(self, keys: split, grown: State) -> None:
+        """The trees with decision nodes stay the same, the lone roots add a constant."""
+        # store the lone roots first, such that the other trees move if the
+        # trees in use get fewer
+        forest = grown.forest
+        used = nnone(used_trees_mask(forest))
+        non_stump = has_decision_nodes(forest.split_tree)
+        order = jnp.argsort(jnp.where(used, non_stump.astype(int), 2), stable=True)
+        forest = permute_trees(forest, order)
+        non_stump = non_stump[order]
+        num_non_stump = jnp.count_nonzero(non_stump).item()
+        assert not non_stump[0]
+        assert non_stump[num_non_stump]
+
+        def tree_contents(forest: Forest) -> list[bytes]:
+            """Dump what is known of each tree with decision nodes, sorted."""
+            num_trees, max_num_leaves = forest.split_tree.shape
+            arrays = [
+                forest.split_tree,
+                jnp.where(forest.split_tree.astype(bool), forest.var_tree, 0),
+                forest.affluence_tree,
+                forest.leaf_indices,
+                forest.to_prune,
+                forest.move_node,
+                forest.tree_life,
+                jnp.where(
+                    is_leaf_used(forest.split_tree)[:, None, :],
+                    forest.leaf_tree.reshape(num_trees, -1, max_num_leaves),
+                    0,
+                ),
+            ]
+            arrays += [
+                x for x in (forest.count_tree, forest.prec_tree) if x is not None
+            ]
+            keep = numpy.asarray(has_decision_nodes(forest.split_tree))
+            arrays = [numpy.asarray(x)[keep] for x in arrays]
+            return sorted(
+                b''.join(x[i].tobytes() for x in arrays) for i in range(keep.sum())
+            )
+
+        update = jit(step_stumps)
+        fit = evaluate_forest(grown.X, forest, sum_batch_axis=-1)
+        scale = jnp.max(jnp.abs(fit)).item()
+
+        # no lone roots, as many as now, and as many as possible
+        for used_trees in (
+            num_non_stump,
+            nnone(forest.used_trees).item(),
+            STUMPS_NUM_TREES,
+        ):
+            # the prior allows a single number of trees
+            log_prior = jnp.where(
+                jnp.arange(STUMPS_NUM_TREES + 1) == used_trees, 0.0, -jnp.inf
+            )
+            state = replace(
+                grown, forest=replace(forest, used_trees_log_prior=log_prior)
+            )
+            new = update(keys.pop(), state)
+            assert new.forest.used_trees == used_trees
+            assert tree_contents(new.forest) == tree_contents(forest)
+            assert_stumps_invariants(new)
+
+            # the other trees move only if they have to, to stay in use
+            new_non_stump = has_decision_nodes(new.forest.split_tree)
+            if used_trees == num_non_stump:
+                assert jnp.all(new_non_stump[:num_non_stump])
+            else:
+                assert_array_equal(new_non_stump, non_stump)
+
+            # the lone roots are new, and shift the fit by a constant
+            new_fit = evaluate_forest(new.X, new.forest, sum_batch_axis=-1)
+            shift = stump_total(new.forest) - stump_total(forest)
+            assert jnp.all(shift != 0)
+            shift = jnp.broadcast_to(shift[..., None], fit.shape)
+            assert_close_matrices(new_fit - fit, shift, atol=1e-5 * scale)
+            resid_shift = (grown.resid - new.resid) * grown.resid_unit[..., None]
+            assert_close_matrices(resid_shift, shift, atol=1e-5 * scale)
+
+    def test_chain(self, keys: split, case: str) -> None:
+        """The state stays valid along a chain, whatever the number of trees in use."""
+        kw = stumps_init_kw(keys.pop(), case)
+        state = init(**kw, used_trees_on_at=5, num_chains=2)
+        used_trees = []
+        for key in keys.pop(30):
+            state = step(key, state)
+            assert_stumps_invariants(state)
+            # `step` donates the state
+            used_trees.append(jnp.copy(nnone(state.forest.used_trees)))
+        assert_matches_rebuild(state)
+
+        # the number of trees changes only after the first steps
+        change = jnp.diff(jnp.stack(used_trees), axis=0)
+        assert not jnp.any(change[:4])
+        assert jnp.any(change[4:])
+
+    def test_off_at_first(self, keys: split) -> None:
+        """Before `used_trees_on_at` steps, the number of trees in use is fixed."""
+        kw = stumps_init_kw(keys.pop(), 'plain')
+        fixed_kw: dict = dict(copy_arrays(kw), used_trees_log_prior=None)
+        fixed = init(**fixed_kw)
+        state = init(**kw, used_trees_on_at=5)
+
+        def drop_prior(state: State) -> State:
+            forest = replace(state.forest, used_trees_log_prior=None)
+            return replace(state, forest=forest, config=fixed.config)
+
+        step_keys = keys.pop(6)
+        for key in step_keys[:5]:
+            fixed = step(random.clone(key), fixed)
+            state = step(key, state)
+        assert_same_states(fixed, drop_prior(state))
+
+        # then the lone roots are replaced
+        state = step_stumps(step_keys[5], state)
+        assert_different_matrices(
+            state.forest.leaf_tree, fixed.forest.leaf_tree, rtol=1e-3, atol=1e-3
+        )
+
+    def test_at_least_one_tree(self, keys: split) -> None:
+        """A tree stays in use even if the prior favors none."""
+        # the trees can not grow, so the prior alone sets their number
+        kw: dict = dict(
+            stumps_init_kw(keys.pop(), 'all_blocked'),
+            used_trees=1,
+            used_trees_log_prior=-1e4 * jnp.arange(STUMPS_NUM_TREES + 1.0),
+        )
+        state = init(**kw)
+        assert jnp.isneginf(nnone(state.forest.used_trees_log_prior)[0])
+        for key in keys.pop(10):
+            state = step(key, state)
+            assert state.forest.used_trees == 1
+            assert_stumps_invariants(state)
+
+    @pytest.mark.parametrize('num_chains', [None, 2])
+    def test_leaf_indices_not_copied(self, keys: split, num_chains: int | None) -> None:
+        """Moving the trees does not copy the leaf indices."""
+        num_trees = 128
+        kw: dict = dict(
+            one_bin_init_kw(keys.pop(), 20_000),
+            min_points_per_decision_node=None,
+            num_trees=num_trees,
+            used_trees=num_trees,
+            random_tree_scan=True,
+            num_chains=num_chains,
+        )
+        key = keys.pop()
+
+        def temp_size(**kwargs: Float32[Array, ' num_trees_plus_1']) -> tuple[int, int]:
+            state = init(**copy_arrays(kw), **kwargs)
+            analysis = step.lower(key, state).compile().memory_analysis()
+            assert analysis is not None
+            return analysis.temp_size_in_bytes, state.forest.leaf_indices.nbytes
+
+        fixed_temp_size, leaf_indices_size = temp_size()
+        sampled_temp_size, _ = temp_size(used_trees_log_prior=jnp.zeros(num_trees + 1))
+        assert sampled_temp_size < fixed_temp_size + leaf_indices_size / 2
+
+    # with the datapoint counts or the precision scales as caches
+    @pytest.mark.parametrize('case', ['plain', 'error_scale'])
+    def test_sharded(self, keys: split, case: str) -> None:
+        """It works with the chains and the data sharded."""
+        if get_device_count() < 4:
+            pytest.skip('Need at least 4 devices for this mesh.')
+        kw = stumps_init_kw(keys.pop(), case)
+        step_keys = keys.pop(15)
+        states = []
+        for mesh in None, dict(chains=2, data=2):
+            state = init(**copy_arrays(kw), used_trees_on_at=5, num_chains=4, mesh=mesh)
+            for key in step_keys:
+                state = step(random.clone(key), state)
+            states.append(state)
+        unsharded, sharded = states
+        assert len(set(nnone(unsharded.forest.used_trees).tolist())) > 1
+        assert_same_states(unsharded, replace(sharded, config=unsharded.config))
+
+    def test_init_rejects(self, keys: split) -> None:
+        """`init` checks the prior on the number of trees and what it requires."""
+        kw = stumps_init_kw(keys.pop(), 'plain')
+        log_prior = kw['used_trees_log_prior']
+
+        def check(
+            error: type[Exception] | tuple[type[Exception], ...],
+            match: str,
+            **kwargs: object,
+        ) -> None:
+            bad_kw: dict = dict(copy_arrays(kw), **kwargs)
+            with pytest.raises(error, match=match):
+                init(**bad_kw)
+
+        check(ValueError, r'requires `used_trees`', used_trees=None)
+        check(ValueError, r'random_tree_scan', random_tree_scan=False)
+        check(ValueError, r'is not \(17,\)', used_trees_log_prior=log_prior[:-1])
+        check(
+            ValueError,
+            r'requires `used_trees_log_prior`',
+            used_trees_log_prior=None,
+            used_trees_on_at=5,
+        )
+        for bad in jnp.nan, jnp.inf:
+            check(
+                EQX_RUNTIME_ERRORS,
+                r'finite or -inf',
+                used_trees_log_prior=log_prior.at[3].set(bad),
+            )
+        assert jnp.isneginf(log_prior[5])
+        check(EQX_RUNTIME_ERRORS, r'finite at used_trees', used_trees=5)
+        assert jnp.isfinite(log_prior[0])
+        check(EQX_RUNTIME_ERRORS, r'finite at used_trees', used_trees=0)
+
+
+def permute_trees(forest: Forest, order: Int32[Array, ' num_trees']) -> Forest:
+    """Store the trees of a forest without a chain axis in another order."""
+    names = (
+        'var_tree',
+        'split_tree',
+        'affluence_tree',
+        'leaf_tree',
+        'leaf_indices',
+        'to_prune',
+        'move_node',
+        'tree_life',
+        'count_tree',
+        'prec_tree',
+        'log_trans_prior',
+        'log_likelihood',
+    )
+    trees = {name: getattr(forest, name) for name in names}
+    return replace(
+        forest, **{k: v[order, ...] for k, v in trees.items() if v is not None}
+    )
+
+
+def assert_stumps_invariants(state: State) -> None:
+    """Check the trees in use come first, and the others are clean lone roots.
+
+    The residuals are compared to the trees evaluated from their decision
+    rules.
+    """
+    forest = state.forest
+    *_, num_trees, _ = forest.split_tree.shape
+    used_trees = nnone(forest.used_trees)
+    unused = ~nnone(used_trees_mask(forest))
+    assert jnp.all(used_trees >= 0)
+    assert jnp.all(used_trees <= num_trees)
+
+    def all_zero(x: Shaped[Array, '...']) -> bool:
+        mask = unused.reshape(*unused.shape, *[1] * (x.ndim - unused.ndim))
+        return not jnp.any(jnp.where(mask, x, 0))
+
+    assert all_zero(forest.split_tree)
+    assert all_zero(forest.leaf_tree)
+    assert all_zero(forest.leaf_indices)
+    assert all_zero(forest.to_prune)
+
+    # the prior excludes the numbers of trees it gives no probability to
+    log_prior = nnone(forest.used_trees_log_prior)[used_trees]
+    assert jnp.all(jnp.isfinite(log_prior))
+
+    rebuilt = rebuild_derived(copy_arrays(state))
+    scale = jnp.max(jnp.abs(rebuilt.resid)).item()
+    assert_close_matrices(
+        state.resid, rebuilt.resid, atol=3e-5 * scale, reduce_rank=True
+    )
+
+
 def one_bin_init_kw(key: Key[Array, ''], n: int) -> dict:
     """Arguments to `init` for the tests of `one_bin_prec_reduction`."""
     data = gen_data(
@@ -3219,6 +3940,8 @@ class GewekeCase(NamedTuple):
     """The number of predictors with ``max_split == 0``, the first ones."""
     used_trees: int | None = None
     random_scan: bool = False
+    trees_prior: Literal['flat', 'poisson', 'geometric'] | None = None
+    """The prior on the number of trees in use."""
 
     def __str__(self) -> str:
         defaults = GewekeCase(self.p, self.nsplits)
@@ -3248,6 +3971,20 @@ def geweke_sparse_kw(
         'supersparse': dict(a=0.1, b=1.0, rho=float(p)),
     }
     return {} if sparsity is None else params[sparsity]
+
+
+def geweke_trees_log_prior(
+    trees_prior: Literal['flat', 'poisson', 'geometric'] | None,
+) -> Float32[Array, ' num_trees_plus_1'] | None:
+    """Prior on the number of trees in use for `init`."""
+    num_trees = jnp.arange(GEWEKE_NUM_TREES + 1.0)
+    mean = GEWEKE_NUM_TREES / 2
+    priors = dict(
+        flat=jnp.zeros_like(num_trees),
+        poisson=jnp.log(mean) * num_trees - gammaln(num_trees + 1),
+        geometric=make_num_trees_prior(num_trees=GEWEKE_NUM_TREES, cost=0.2),
+    )
+    return None if trees_prior is None else priors[trees_prior]
 
 
 def geweke_state(key: Key[Array, ''], case: GewekeCase) -> ChainDataState:
@@ -3298,6 +4035,7 @@ def geweke_state(key: Key[Array, ''], case: GewekeCase) -> ChainDataState:
         filter_splitless_vars=case.splitless,
         num_trees=GEWEKE_NUM_TREES,
         used_trees=case.used_trees,
+        used_trees_log_prior=geweke_trees_log_prior(case.trees_prior),
         check_num_trees=False,
         p_nonterminal=p_nonterminal,
         sum_trees_prior_cov_inv=sum_trees_prior_cov_inv,
@@ -3361,6 +4099,15 @@ def chain_summaries(
         **{f'varcount[{i}]': varcount[i] for i in range(p)},
         **{f'y_test[{i}]': yhat[i] for i in range(num_yhat)},
     }
+
+    if forest.used_trees_log_prior is not None:
+        used_trees = nnone(forest.used_trees)
+        num_non_stump = jnp.count_nonzero(has_decision_nodes(forest.split_tree))
+        out['number of trees in use'] = used_trees
+        out['number of lone roots in use'] = used_trees - num_non_stump
+        total = stump_total(forest).ravel()
+        (size,) = total.shape
+        out |= {f'total of lone roots[{i}]': total[i] for i in range(size)}
 
     if forest.sparsity.theta is not None:
         assert forest.sparsity.log_s is not None
@@ -3461,6 +4208,58 @@ def avg_max_tree_depth(
         # leaf precision and of the variable selection
         GewekeCase(10, 255, leaf_prior=True, used_trees=12),
         GewekeCase(3, 2, sparsity='free', used_trees=12, random_scan=True),
+        # sample the number of trees in use; with a flatter tree prior more of
+        # them are lone roots
+        GewekeCase(
+            3, 2, flat=True, used_trees=12, random_scan=True, trees_prior='flat'
+        ),
+        GewekeCase(
+            10,
+            255,
+            leaf_prior=True,
+            error_scale=True,
+            used_trees=12,
+            random_scan=True,
+            trees_prior='poisson',
+        ),
+        GewekeCase(
+            10,
+            255,
+            outcome='multivariate',
+            leaf_prior=True,
+            used_trees=12,
+            random_scan=True,
+            trees_prior='flat',
+        ),
+        GewekeCase(
+            3,
+            2,
+            flat=True,
+            outcome='mixed',
+            sparsity='free',
+            used_trees=12,
+            random_scan=True,
+            trees_prior='geometric',
+        ),
+        # the constraints make fewer trees in use more likely than the prior
+        GewekeCase(
+            3,
+            2,
+            flat=True,
+            min_points=(6, 3),
+            used_trees=12,
+            random_scan=True,
+            trees_prior='flat',
+        ),
+        GewekeCase(
+            10,
+            255,
+            min_points=(6, 3),
+            error_scale=True,
+            used_trees=12,
+            random_scan=True,
+            trees_prior='geometric',
+        ),
     ],
     ids=str,
 )
@@ -4034,6 +4833,34 @@ def test_chol_with_gersh_singular() -> None:
     L = chol_with_gersh(mat)
     assert jnp.all(jnp.isfinite(L))
     assert_close_matrices(L @ L.T, mat, rtol=1e-4)
+
+
+@pytest.mark.parametrize('k', [3, 6])
+def test_eigh(keys: split, k: int) -> None:
+    """Check `eigh` diagonalizes both matrices, with the eigenvalues of scipy."""
+
+    def random_matrix(key: Key[Array, '']) -> Float32[Array, 'k k']:
+        x = random.normal(key, (k, 4 * k))
+        return x @ x.T
+
+    a = random_matrix(keys.pop())
+    b = random_matrix(keys.pop())
+    w, v = eigh(a, b)
+
+    a = numpy.asarray(a, numpy.float64)
+    b = numpy.asarray(b, numpy.float64)
+    w = numpy.asarray(w, numpy.float64)
+    v = numpy.asarray(v, numpy.float64)
+    assert_close_matrices(v.T @ b @ v, numpy.eye(k), rtol=1e-5)
+    assert_close_matrices(v.T @ a @ v, numpy.diag(w), rtol=1e-5)
+    assert_close_matrices(w, linalg.eigh(a, b, eigvals_only=True), rtol=1e-5)
+
+
+def test_eigh_singular() -> None:
+    """Check `eigh` gives a finite result if the second matrix is singular."""
+    w, v = eigh(jnp.eye(5), jnp.ones((5, 5)))
+    assert jnp.all(jnp.isfinite(w))
+    assert jnp.all(jnp.isfinite(v))
 
 
 @jit

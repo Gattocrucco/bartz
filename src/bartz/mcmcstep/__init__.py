@@ -33,6 +33,7 @@ Initialization and stepping
     init
     step
     make_p_nonterminal
+    make_num_trees_prior
     OutcomeType
 
 MCMC state
@@ -83,6 +84,7 @@ from bartz.mcmcstep._state import (
     StepConfig,
     Wishart,
     init,
+    make_num_trees_prior,
     make_p_nonterminal,
 )
 from bartz.mcmcstep._step import step

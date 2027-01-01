@@ -51,6 +51,7 @@ from bartz.debug import (
     trees_BART_to_bartz,
 )
 from bartz.debug._prior import (
+    ForestStructure,
     MinPointsCriterion,
     RejectionCriterion,
     TreeStructure,
@@ -79,6 +80,7 @@ from bartz.grove._check import check_tree
 from bartz.mcmcloop import compute_varcount, evaluate_trace
 from bartz.mcmcstep import DiagWishart, State, Wishart, init, make_p_nonterminal
 from bartz.mcmcstep._rebuild import rebuild_derived
+from bartz.mcmcstep._state import used_trees_mask
 from bartz.prepcovars import GivenSplitsBinner
 from tests.util import (
     EQX_RUNTIME_ERRORS,
@@ -291,7 +293,7 @@ class TestSampleForest:
             max_split=args.max_split,
             p_nonterminal=args.p_nonterminal,
             log_s=args.log_s,
-        )
+        ).trees
         max_num_leaves = 2**args.p_nonterminal.size
         leaf_tree = sample_leaves(
             keys.pop(), (*shape, max_num_leaves), jnp.reciprocal(args.sigma_mu)
@@ -570,7 +572,7 @@ class TestMinPointsCriterion:
 
 
 class TestConstrainedForestStructure:
-    """Test `_prior.sample_forest_structure` with a criterion."""
+    """Test `_prior.sample_forest_structure` with a criterion or a prior on the number of trees in use."""
 
     @pytest.fixture
     def criterion(self, keys: split) -> MinPointsCriterion:
@@ -585,14 +587,26 @@ class TestConstrainedForestStructure:
         """Prepare the prior parameters."""
         return dict(max_split=jnp.full(2, 3, jnp.uint8), p_nonterminal=jnp.full(4, 0.7))
 
+    def sample_free(self, key: Key[Array, '']) -> ForestStructure:
+        """Sample trees without a criterion, in a fixed number to compile once."""
+        return sample_forest_structure(key, (50_000,), **self.kw())
+
+    def log_prior(self) -> Float32[Array, ' num_trees_plus_1']:
+        """Prepare a prior on the number of trees in use."""
+        return jnp.array([-jnp.inf, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5])
+
     def test_matches_filtering(
         self, keys: split, criterion: MinPointsCriterion
     ) -> None:
         """Conditioning on a criterion matches filtering unconditioned trees."""
-        constrained = sample_forest_structure(
+        forests = sample_forest_structure(
             keys.pop(), (5_000,), criterion=criterion, **self.kw()
         )
-        free = sample_forest_structure(keys.pop(), (50_000,), **self.kw())
+        assert forests.used_trees is None
+        constrained = forests.trees
+        forests = self.sample_free(keys.pop())
+        assert forests.used_trees is None
+        free = forests.trees
         accept = vmap(criterion.accept)
         assert jnp.all(accept(constrained))
         accepted = accept(free)
@@ -611,15 +625,88 @@ class TestConstrainedForestStructure:
             sample_forest_structure(
                 keys.pop(), (3, 10), criterion=criterion, log_s=log_s, **self.kw()
             )
+        with pytest.raises(ValueError, match='shared `log_s`'):
+            sample_forest_structure(
+                keys.pop(),
+                (3, 10),
+                used_trees_log_prior=jnp.zeros(11),
+                criterion=criterion,
+                log_s=log_s,
+                **self.kw(),
+            )
+
+    def test_constrained_used_trees(
+        self, keys: split, criterion: MinPointsCriterion
+    ) -> None:
+        """Check each tree in use multiplies the probability of their number by the one of satisfying the criterion."""
+        log_prior = self.log_prior()
+        num_forests, num_trees = 5_000, log_prior.size - 1
+        forests = sample_forest_structure(
+            keys.pop(),
+            (num_forests, num_trees),
+            used_trees_log_prior=log_prior,
+            criterion=criterion,
+            **self.kw(),
+        )
+        accept = vmap(criterion.accept)  # vmap over trees
+
+        # check the trees in use satisfy the criterion, and some not in use don't
+        accepted = vmap(accept)(forests.trees)  # vmap over samples
+        used_trees = nnone(forests.used_trees)
+        used = jnp.arange(num_trees) < used_trees[:, None]
+        assert jnp.all(accepted | ~used)
+        assert not jnp.all(accepted | used)
+
+        # estimate acceptance probability
+        free = self.sample_free(keys.pop()).trees
+        log_p_accept = jnp.log(jnp.mean(accept(free)))
+        assert -2 < log_p_accept < -0.1
+
+        # estimate the prior on the number of trees with constraints
+        expected = softmax(log_prior + jnp.arange(num_trees + 1) * log_p_accept)
+        expected = numpy.asarray(expected[1:], numpy.float64)
+
+        # histogram the drawn number of trees
+        observed = jnp.bincount(used_trees, length=num_trees + 1)
+
+        # check 0 trees is forbidden (-inf above)
+        assert observed[0] == 0
+
+        # compare the estimated prior with the empirical distribution
+        test = stats.chisquare(observed[1:], num_forests * expected / expected.sum())
+        assert test.pvalue > 1e-3
+
+        # check the number of nodes has the same distribution across using the
+        # constrained samples and applying ourselves the constraint by
+        # filtering unconstrained samples
+        num_nodes = jnp.count_nonzero(forests.trees.split_tree, axis=-1)
+        reference = jnp.count_nonzero(free.split_tree[accept(free)], axis=-1)
+        assert ks_2samp(num_nodes[used], reference).pvalue > 1e-3
+
+    def test_free_used_trees(self, keys: split) -> None:
+        """Check that, without a criterion, the number of trees in use follows its prior."""
+        log_prior = self.log_prior()
+        batch, num_trees = (50, 100), log_prior.size - 1
+        forests = sample_forest_structure(
+            keys.pop(), (*batch, num_trees), used_trees_log_prior=log_prior, **self.kw()
+        )
+        used_trees = nnone(forests.used_trees)
+        assert used_trees.shape == batch
+
+        expected = numpy.asarray(softmax(log_prior)[1:], numpy.float64)
+        observed = jnp.bincount(used_trees.ravel(), length=num_trees + 1)
+        assert observed[0] == 0
+        expected = used_trees.size * expected / expected.sum()
+        assert stats.chisquare(observed[1:], expected).pvalue > 1e-3
 
 
 class TestSamplePriorConstraintsChains:
     """Test `sample_prior` with constraints and a fixed `log_s` in multiple chains."""
 
-    def init(self, keys: split) -> State:
+    def init(self, keys: split, **kwargs: Any) -> State:
         """Create a multichain state with constraints and a fixed `log_s`."""
         p, n = 2, 20
-        return init(
+        kw: dict = dict(
             X=random.randint(keys.pop(), (p, n), 0, 4, jnp.uint8),
             y=jnp.zeros(n),
             offset=0.0,
@@ -633,6 +720,7 @@ class TestSamplePriorConstraintsChains:
             log_s=jnp.array([0.0, -1.0]),
             num_chains=3,
         )
+        return init(**dict(kw, **kwargs))
 
     def test_shared(self, keys: split) -> None:
         """The fixed `log_s` has no chain axis, and `sample_prior` works with it."""
@@ -640,6 +728,43 @@ class TestSamplePriorConstraintsChains:
         assert nnone(state.forest.sparsity.log_s).shape == (2,)
         state = sample_prior(keys.pop(), state)
         assert state.forest.split_tree.any()
+
+    def test_used_trees(self, keys: split) -> None:
+        """With a prior on the number of trees in use, only those satisfy the constraints."""
+        num_trees = 8
+        num_chains = 200
+        state = self.init(
+            keys,
+            num_trees=num_trees,
+            used_trees=4,
+            used_trees_log_prior=jnp.zeros(num_trees + 1),  # uniform prior
+            random_tree_scan=True,
+            num_chains=num_chains,
+        )
+
+        state = sample_prior(keys.pop(), state)
+        forest = state.forest
+
+        # check basic properties of sampled `used_trees`
+        used_trees = nnone(forest.used_trees)
+        assert used_trees.shape == (num_chains,)
+        assert jnp.all((used_trees >= 1) & (used_trees <= num_trees))
+        # the constraints favor fewer trees than the prior, which averages 4.5
+        assert jnp.mean(used_trees) < 3.5
+
+        # check all sampled trees satisfy the constraints
+        criterion = MinPointsCriterion(
+            X=state.X,
+            min_points_per_decision_node=nnone(forest.min_points_per_decision_node),
+            min_points_per_leaf=nnone(forest.min_points_per_leaf),
+        )
+        trees = TreeStructure(var_tree=forest.var_tree, split_tree=forest.split_tree)
+        assert jnp.all(vmap(vmap(criterion.accept))(trees))
+
+        # check all trees not in use are roots, and some in use are not
+        used = nnone(used_trees_mask(forest))
+        assert not jnp.any(forest.split_tree, where=~used[..., None])
+        assert jnp.any(forest.split_tree)
 
 
 class TestSampleModel:
@@ -1004,7 +1129,7 @@ class TestLeafLayout:
             shape,
             max_split=jnp.full(3, 10, jnp.uint8),
             p_nonterminal=jnp.full(maxdepth, 0.8),
-        )
+        ).trees
         leaf_tree = random.normal(keys.pop(), (*shape, 2 ** (maxdepth + 1)))
         is_leaf = vmap(partial(is_actual_leaf, add_bottom_level=True))(
             structure.split_tree

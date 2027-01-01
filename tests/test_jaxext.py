@@ -56,7 +56,7 @@ from jax import numpy as jnp
 from jax.scipy.linalg import solve_triangular as library_solve_triangular  # noqa: TID251
 from jax.sharding import AxisType, Mesh, PartitionSpec
 from jax.typing import DTypeLike
-from jaxtyping import Array, Bool, Float, Float32, Int32, Key, Shaped
+from jaxtyping import Array, Bool, Float, Float32, Int32, Key, PyTree, Shaped
 from pytest import Subtests  # noqa: PT013
 from scipy.special import ndtr as scipy_ndtr
 from scipy.stats import anderson_ksamp, ks_1samp, truncnorm
@@ -79,6 +79,7 @@ from bartz._jaxext import (
     get_device_count,
     is_key,
     jit,
+    relocate_rows,
     sequential_vmap,
     sliced_map,
     solve_triangular,
@@ -89,7 +90,11 @@ from bartz._jaxext import (
     variable_length_update,
     vmap_max,
 )
-from bartz._jaxext._jaxext import get_cgroup_cpu_quota
+from bartz._jaxext._jaxext import (
+    get_cgroup_cpu_quota,
+    relocate_rows_at_once,
+    relocate_rows_in_series,
+)
 from bartz._jaxext._linalg import cholesky_unrolled, solve_triangular_unrolled
 from bartz._jaxext.random import categorical, loggamma, poisson
 from bartz._jaxext.random._poisson import NUM_TERMS, poisson_from_normal
@@ -1340,6 +1345,26 @@ def sum_rows(
     return lax.fori_loop(0, num_rows, body, jnp.zeros(num_cols))
 
 
+def scale_rows(
+    scale: Float32[Array, ''], table: Float32[Array, 'rows cols'] | InPlace
+) -> tuple[Float32[Array, 'rows cols'] | InPlace, Float32[Array, '']]:
+    """Multiply the rows of `table` by `scale` one at a time in a loop, then sum a column."""
+    (num_rows,) = table[:, 0].shape
+
+    def body(
+        i: Int32[Array, ''], table: Float32[Array, 'rows cols'] | InPlace
+    ) -> Float32[Array, 'rows cols'] | InPlace:
+        row = scale * table[i, :]
+        return dynamic_update_slice_in_dim(table, row[None, :], i)
+
+    table = lax.fori_loop(0, num_rows, body, table)
+    return table, jnp.sum(table[:, 0])
+
+
+# `sum_rows` only reads the table, `scale_rows` updates it
+sequential_vmap_funcs = pytest.mark.parametrize('func', [sum_rows, scale_rows])
+
+
 class TestSequentialVmap:
     """Test `_jaxext.sequential_vmap`."""
 
@@ -1347,39 +1372,47 @@ class TestSequentialVmap:
     def args(
         self, keys: split
     ) -> tuple[Float32[Array, ' 4'], Float32[Array, '4 rows cols']]:
-        """Generate a batch of inputs to `sum_rows`."""
+        """Generate a batch of inputs to `sum_rows` and `scale_rows`."""
         scale = random.normal(keys.pop(), (4,))
         table = random.normal(keys.pop(), (4, 100, 1000))
         return scale, table
 
-    def test_unbatched(self, args: tuple) -> None:
+    @sequential_vmap_funcs
+    def test_unbatched(self, args: tuple, func: Callable) -> None:
         """Without vmap, it is the function itself."""
         scale, table = args
-        f = sequential_vmap(sum_rows, in_place=lambda _scale, table: table)
-        assert_close_matrices(
-            f(scale[0], table[0]), sum_rows(scale[0], table[0]), rtol=1e-6
+        f = sequential_vmap(func, in_place=lambda _scale, table: table)
+        tree.map(
+            partial(assert_close_matrices, rtol=1e-6, reduce_rank=True),
+            f(scale[0], table[0]),
+            func(scale[0], table[0]),
         )
 
+    @sequential_vmap_funcs
     @pytest.mark.parametrize('in_place', [False, True])
-    def test_batched(self, args: tuple, in_place: bool) -> None:
+    def test_batched(self, args: tuple, func: Callable, in_place: bool) -> None:
         """Under vmap, it is like vmap, with the in-place arguments passed as views."""
         seen = []
 
         def f(
             scale: Float32[Array, ''], table: Float32[Array, 'rows cols'] | InPlace
-        ) -> Float32[Array, ' cols']:
+        ) -> PyTree:
             seen.append(type(table))
-            return sum_rows(scale, table)
+            return func(scale, table)
 
         g = sequential_vmap(
             f, in_place=(lambda _scale, table: table) if in_place else None
         )
         out = jit(vmap(g))(*args)
-        assert_close_matrices(out, vmap(sum_rows)(*args), rtol=1e-5)
+        tree.map(
+            partial(assert_close_matrices, rtol=1e-5, reduce_rank=True),
+            out,
+            vmap(func)(*args),
+        )
         assert (InPlace in seen) == in_place
 
     def test_no_copy(self, args: tuple) -> None:
-        """The arrays read in place are not copied apart for each batch element."""
+        """The arrays passed in place are not copied apart for each batch element."""
 
         def temp(in_place: bool) -> int:
             g = sequential_vmap(
@@ -1394,21 +1427,48 @@ class TestSequentialVmap:
         assert temp(in_place=False) >= element
         assert temp(in_place=True) < element
 
-    def test_unbatched_argument(self, args: tuple) -> None:
-        """An unbatched argument is passed as is, also if to be read in place."""
-        scale, table = args
-        g = sequential_vmap(sum_rows, in_place=lambda _scale, table: table)
-        out = jit(vmap(g, in_axes=(0, None)))(scale, table[0])
-        desired = vmap(sum_rows, in_axes=(0, None))(scale, table[0])
-        assert_close_matrices(out, desired, rtol=1e-5)
+    def test_updated_in_place(self, args: tuple) -> None:
+        """An array updated through its view is the output, without copies."""
+        _, table = args
+        g = sequential_vmap(scale_rows, in_place=lambda _scale, table: table)
+        analysis = (
+            jit(vmap(g), donate_argnums=(1,)).lower(*args).compile().memory_analysis()
+        )
+        assert analysis is not None
+        assert analysis.alias_size_in_bytes >= table.nbytes
+        assert analysis.temp_size_in_bytes < table[0, :, :].nbytes
 
-    def test_empty(self, args: tuple) -> None:
+    @sequential_vmap_funcs
+    def test_unbatched_argument(self, args: tuple, func: Callable) -> None:
+        """An unbatched argument is passed as is, also if to be passed in place."""
+        scale, table = args
+        g = sequential_vmap(func, in_place=lambda _scale, table: table)
+        out = jit(vmap(g, in_axes=(0, None)))(scale, table[0])
+        desired = vmap(func, in_axes=(0, None))(scale, table[0])
+        tree.map(
+            partial(assert_close_matrices, rtol=1e-5, reduce_rank=True), out, desired
+        )
+
+    @sequential_vmap_funcs
+    def test_empty(self, args: tuple, func: Callable) -> None:
         """Over an empty batch, the output is empty."""
         scale, table = args
-        _, _, num_cols = table.shape
-        g = sequential_vmap(sum_rows, in_place=lambda _scale, table: table)
+        g = sequential_vmap(func, in_place=lambda _scale, table: table)
         out = vmap(g)(scale[:0], table[:0, :, :])
-        assert out.shape == (0, num_cols)
+        desired = vmap(func)(scale[:0], table[:0, :, :])
+        assert tree.map(jnp.shape, out) == tree.map(jnp.shape, desired)
+
+    def test_same_view_twice(self, args: tuple) -> None:
+        """Returning two views of the same array is an error."""
+
+        def f(
+            scale: Float32[Array, ''], table: Float32[Array, 'rows cols'] | InPlace
+        ) -> PyTree:
+            return table, dynamic_update_slice_in_dim(table, scale * table[:1, :], 0)
+
+        g = sequential_vmap(f, in_place=lambda _scale, table: table)
+        with pytest.raises(AssertionError, match='two views of the same array'):
+            vmap(g)(*args)
 
 
 # a toy function to scan with `variable_length_scan`, with its inputs and outputs
@@ -1573,6 +1633,20 @@ class TestDynamicSliceInDim:
             dynamic_update_slice_in_dim(x, -block, start, axis),
             lax.dynamic_update_slice_in_dim(x, -block, start, axis),
         )
+
+    @pytest.mark.parametrize('axis', [0, 1])
+    def test_view(self, x: Float32[Array, '3 7 5'], axis: int) -> None:
+        """On an `InPlace`, the update is within the element of the whole array."""
+        # not of the type of the index of the element
+        start = jnp.uint8(1)
+        element = x[2, :, :]
+        block = -lax.dynamic_slice_in_dim(element, start, 2, axis)
+        out = dynamic_update_slice_in_dim(
+            InPlace(x, jnp.int32(2), 0), block, start, axis
+        )
+        assert isinstance(out, InPlace)
+        desired = lax.dynamic_update_slice_in_dim(element, block, start, axis)
+        assert_array_equal(out.array, x.at[2, :, :].set(desired))
 
     @pytest.mark.parametrize('nested', [False, True])
     def test_vmap_stays_slice(self, x: Float32[Array, '3 7 5'], nested: bool) -> None:
@@ -1817,6 +1891,149 @@ class TestVariableLengthUpdate:
             assert_close_matrices(
                 new[i, :length, :], desired_new[i, :length, :], rtol=1e-6
             )
+
+
+def relocate_rows_reference(
+    x: Shaped[Array, ' num *shape'], dest: Int32[Array, ' num'], start: int, stop: int
+) -> Shaped[numpy.ndarray, ' num *shape']:
+    """Implement `relocate_rows` on numpy arrays."""
+    out = numpy.array(x)
+    for i in range(max(start, 0), min(stop, len(out))):
+        out[dest[i]] = out[i]
+        out[i] = 0
+    return out
+
+
+def relocate_rows_args(
+    key: Key[Array, ''], start: int, shape: tuple[int, ...] = (12, 5)
+) -> tuple[Int32[Array, '*shape'], Int32[Array, ' num']]:
+    """Make an array without zeros, and destinations for the rows from `start` on.
+
+    About half of the rows stay where they are, the others go to distinct rows
+    before `start`, as many as there are.
+    """
+    keys = split(key, 3)
+    num, *_ = shape
+    x = random.randint(keys.pop(), shape, 1, 100)
+    start = min(max(start, 0), num)
+    rows = jnp.arange(num)
+    moves = random.bernoulli(keys.pop(), 0.5, (num,)) & (rows >= start)
+    rank = jnp.cumsum(moves) - 1
+    moves &= rank < start
+    targets = jnp.zeros(num, int).at[:start].set(random.permutation(keys.pop(), start))
+    return x, jnp.where(moves, targets[rank], rows)
+
+
+@pytest.mark.parametrize(
+    'relocate', [relocate_rows, relocate_rows_at_once, relocate_rows_in_series]
+)
+class TestRelocateRows:
+    """Test `_jaxext.relocate_rows` and the implementations it picks from."""
+
+    @pytest.mark.parametrize(
+        ('start', 'stop'),
+        [
+            (4, 9),
+            (9, 12),
+            # no row before the range to move to, the rows are zeroed
+            (0, 3),
+            # empty ranges
+            (0, 0),
+            (7, 7),
+            (9, 4),
+            # ranges past the ends
+            (6, 20),
+            (-3, 2),
+        ],
+    )
+    @pytest.mark.parametrize('shape', [(12,), (12, 5), (12, 2, 3)])
+    def test_matches_reference(
+        self,
+        keys: split,
+        relocate: Callable,
+        start: int,
+        stop: int,
+        shape: tuple[int, ...],
+    ) -> None:
+        """It moves the rows in the range and zeroes them."""
+        x, dest = relocate_rows_args(keys.pop(), start, shape)
+        out = jit(relocate)(x, dest, jnp.int32(start), jnp.int32(stop))
+        assert_array_equal(out, relocate_rows_reference(x, dest, start, stop))
+
+    @pytest.mark.parametrize('nested', [False, True])
+    def test_vmap(self, keys: split, relocate: Callable, nested: bool) -> None:
+        """Under vmap, each batch element has its own range and destinations."""
+        ranges = ((4, 9), (12, 12), (0, 5), (10, 11))
+        args = [
+            relocate_rows_args(key, start)
+            for key, (start, _) in zip(keys.pop(4), ranges, strict=True)
+        ]
+        x, dest = tree.map(lambda *leaves: jnp.stack(leaves), *args)
+        start, stop = jnp.array(ranges, jnp.int32).T
+        f = vmap(relocate)
+        batch = x, dest, start, stop
+        if nested:
+            f = vmap(f)
+            batch = tree.map(lambda leaf: leaf.reshape(2, 2, *leaf.shape[1:]), batch)
+        out = jit(f)(*batch).reshape(x.shape)
+        for i, bounds in enumerate(ranges):
+            assert_array_equal(
+                out[i], relocate_rows_reference(x[i], dest[i], *bounds), err_msg=str(i)
+            )
+
+    def test_vmap_unbatched_array(self, keys: split, relocate: Callable) -> None:
+        """Under vmap, an array shared by the batch is copied for each element."""
+        x, dest = relocate_rows_args(keys.pop(), 4)
+        stop = jnp.array([4, 7, 12], jnp.int32)
+        f = vmap(relocate, in_axes=(None, None, None, 0))
+        out = jit(f)(x, dest, jnp.int32(4), stop)
+        for i, stop_i in enumerate(stop.tolist()):
+            assert_array_equal(out[i], relocate_rows_reference(x, dest, 4, stop_i))
+
+    @pytest.mark.parametrize('batched', [False, True])
+    def test_in_place(self, keys: split, relocate: Callable, batched: bool) -> None:
+        """The array is updated without copying it."""
+        num = 64
+        x, dest = relocate_rows_args(keys.pop(), num // 2, (num, 10_000))
+        start = jnp.int32(num // 2)
+        stop = jnp.int32(num)
+        f = relocate
+        if batched:
+            f = vmap(f)
+            x, dest, start, stop = tree.map(
+                lambda leaf: jnp.stack([leaf, leaf]), (x, dest, start, stop)
+            )
+        analysis = (
+            jit(f, donate_argnums=(0,))
+            .lower(x, dest, start, stop)
+            .compile()
+            .memory_analysis()
+        )
+        assert analysis is not None
+        assert analysis.alias_size_in_bytes >= x.nbytes
+        assert analysis.temp_size_in_bytes < x.nbytes / 2
+
+    def test_shard_map(self, keys: split, relocate: Callable) -> None:
+        """It works under vmap within `shard_map`."""
+        if get_device_count() < 2:  # branch covered in single jax cpu test config
+            pytest.skip('Requires at least 2 devices')
+        mesh = make_mesh(
+            (2,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()[:2]
+        )
+        sharding = NamedSharding(mesh, PartitionSpec('a'))
+        ranges = ((4, 9), (12, 12), (0, 5), (10, 11))
+        args = [
+            relocate_rows_args(key, start)
+            for key, (start, _) in zip(keys.pop(4), ranges, strict=True)
+        ]
+        x, dest = tree.map(lambda *leaves: jnp.stack(leaves), *args)
+        start, stop = jnp.array(ranges, jnp.int32).T
+        f = vmap(relocate)
+        sharded = shard_map(
+            f, mesh=mesh, in_specs=PartitionSpec('a'), out_specs=PartitionSpec('a')
+        )
+        out = jit(sharded)(*device_put((x, dest, start, stop), sharding))
+        assert_array_equal(out, f(x, dest, start, stop))
 
 
 def random_posdef(
