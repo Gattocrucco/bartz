@@ -1,7 +1,7 @@
 #!/bin/bash
 # bartz/config/asv-install.sh
 #
-# Copyright (c) 2026, The Bartz Contributors
+# Copyright (c) 2026-2027, The Bartz Contributors
 #
 # This file is part of bartz.
 #
@@ -41,8 +41,16 @@ if [ -z "$ENV_DIR" ]; then
     exit 1
 fi
 
-# Detect CUDA version (same logic as Makefile)
-CUDA_VERSION=$(nvidia-smi 2>/dev/null | grep -o 'CUDA Version: [0-9]*' | cut -d' ' -f3 || echo "")
+# Detect CUDA version (same pattern as Makefile)
+CUDA_VERSION=""
+if SMI_OUTPUT=$(nvidia-smi 2>/dev/null); then
+    CUDA_VERSION=$(echo "$SMI_OUTPUT" | grep -oE 'CUDA (UMD )?Version: [0-9]+' | grep -oE '[0-9]+$' || echo "")
+    if [ -z "$CUDA_VERSION" ]; then
+        # do not fall back to cpu, it would benchmark the wrong device
+        echo "Error: failed to parse the cuda version from nvidia-smi output" >&2
+        exit 1
+    fi
+fi
 
 # Determine the extra to install
 if [ -z "$CUDA_VERSION" ]; then
