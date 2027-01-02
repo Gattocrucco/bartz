@@ -42,14 +42,14 @@ if [ -z "$ENV_DIR" ]; then
 fi
 
 # Detect CUDA version (same pattern as Makefile)
-CUDA_VERSION=""
-if SMI_OUTPUT=$(nvidia-smi 2>/dev/null); then
-    CUDA_VERSION=$(echo "$SMI_OUTPUT" | grep -oE 'CUDA (UMD )?Version: [0-9]+' | grep -oE '[0-9]+$' || echo "")
-    if [ -z "$CUDA_VERSION" ]; then
-        # do not fall back to cpu, it would benchmark the wrong device
-        echo "Error: failed to parse the cuda version from nvidia-smi output" >&2
-        exit 1
-    fi
+# nvidia-smi may print the version and still fail because of a mere warning
+SMI_STATUS=0
+SMI_OUTPUT=$(nvidia-smi 2>/dev/null) || SMI_STATUS=$?
+CUDA_VERSION=$(echo "$SMI_OUTPUT" | grep -oE 'CUDA (UMD )?Version: [0-9]+' | grep -oE '[0-9]+$' || echo "")
+if [ -z "$CUDA_VERSION" ] && [ "$SMI_STATUS" -eq 0 ]; then
+    # do not fall back to cpu, it would benchmark the wrong device
+    echo "Error: failed to parse the cuda version from nvidia-smi output" >&2
+    exit 1
 fi
 
 # Determine the extra to install
